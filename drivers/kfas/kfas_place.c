@@ -587,7 +587,7 @@ static void kfas_place_pass_locked(bool urgent)
 		struct task_struct *task;
 		struct pid *pid_ref = NULL;
 		int tgt_cpu;
-		u32 umin;
+		u32 umin, t_busy = 0;
 		int boost;
 
 		tgt_cpu = kfas_pick_crit_cpu_locked((int)i, cfg->prime_enable,
@@ -624,15 +624,32 @@ static void kfas_place_pass_locked(bool urgent)
 				kfas_set_core_ctl_boost_locked(true);
 		}
 
-		/* Dynamic per-task uclamp_min scaled gently with frame pressure */
-		umin = cfg->crit_uclamp_min +
-		       (g_kfas.perf_level * 160) / 1000;
+		if (have_prev && pass_dt_us >= 20000) {
+			t_busy = (u32)min_t(u64, 100ULL,
+					    div64_u64((u64)e->delta_exec_us * 100ULL,
+						      pass_dt_us));
+			if (t_busy > max_busy)
+				max_busy = t_busy;
+		}
+
+		/*
+		 * Keep light-load uclamp_min near the cluster EM efficiency
+		 * knee (~1.25-1.4 GHz) so WALT_CPUFREQ_UCLAMP leaves mid OPPs
+		 * free; escalate the floor only when this thread is genuinely
+		 * busy or consecutive frame drops need 0.5ms rescue headroom.
+		 */
+		umin = cfg->crit_uclamp_min;
+		if (g_kfas.perf_level > 450 &&
+		    (t_busy >= 45 || e->demand >= 420))
+			umin += ((g_kfas.perf_level - 450) * 110) / 550;
 		if (urgent || g_kfas.jank_streak >= 2)
-			umin = min_t(u32, 920, umin + 140);
+			umin = min_t(u32, 780, umin + 140);
 		if (tgt_cpu == g_kfas.topo.prime_cpu && cfg->prime_enable &&
-		    (g_kfas.perf_level >= 750 || g_kfas.jank_streak >= 2))
-			umin = max_t(u32, umin, 560);
-		umin = clamp_t(u32, umin, 280, 960);
+		    (urgent || g_kfas.jank_streak >= 2 ||
+		     (g_kfas.perf_level >= 800 &&
+		      (t_busy >= 55 || e->demand >= 560))))
+			umin = max_t(u32, umin, 480);
+		umin = clamp_t(u32, umin, 285, 860);
 
 #if IS_ENABLED(CONFIG_SCHED_WALT)
 		boost = (urgent || g_kfas.jank_streak >= 2) ?
@@ -653,14 +670,6 @@ static void kfas_place_pass_locked(bool urgent)
 		m->delta_exec_us = e->delta_exec_us;
 		m->uclamp_min = umin;
 		m->uclamp_max = 1024;
-		if (have_prev && pass_dt_us >= 20000) {
-			u32 busy = (u32)min_t(u64, 100ULL,
-					      div64_u64((u64)e->delta_exec_us * 100ULL,
-							pass_dt_us));
-
-			if (busy > max_busy)
-				max_busy = busy;
-		}
 
 		task = kfas_task_get_and_pid(e->tid, tgid, &pid_ref);
 		if (task) {

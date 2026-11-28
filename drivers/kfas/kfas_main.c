@@ -92,7 +92,7 @@ static void kfas_init_default_profiles(void)
 	g_kfas.placement_enable = true;
 	g_kfas.contain_workers = true;
 	g_kfas.unpause_big = true;
-	g_kfas.daily_enable = true;
+	g_kfas.daily_enable = false;
 	g_kfas.dcvs_enable = true;
 
 	g_kfas.mode_cfg[KFAS_MODE_POWERSAVE] = (struct kfas_mode_cfg){
@@ -115,7 +115,7 @@ static void kfas_init_default_profiles(void)
 		.little_floor_khz = 1017600,
 		.temp_thresh_mc = 0,
 		.worker_uclamp_max = 350,
-		.crit_uclamp_min = 320,
+		.crit_uclamp_min = 300,
 		.prime_enable = true,
 	};
 
@@ -127,7 +127,7 @@ static void kfas_init_default_profiles(void)
 		.little_floor_khz = 1228800,
 		.temp_thresh_mc = 95000,
 		.worker_uclamp_max = 420,
-		.crit_uclamp_min = 400,
+		.crit_uclamp_min = 340,
 		.prime_enable = true,
 	};
 
@@ -139,7 +139,7 @@ static void kfas_init_default_profiles(void)
 		.little_floor_khz = 1344000,
 		.temp_thresh_mc = 95000,
 		.worker_uclamp_max = 480,
-		.crit_uclamp_min = 500,
+		.crit_uclamp_min = 400,
 		.prime_enable = true,
 	};
 }

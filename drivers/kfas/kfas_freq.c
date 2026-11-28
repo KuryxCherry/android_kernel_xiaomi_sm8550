@@ -359,6 +359,8 @@ void kfas_freq_release_dcvs_locked(void)
 static void kfas_dcvs_update_locked(const struct kfas_mode_cfg *cfg,
 				    bool rescue_or_severe)
 {
+	u32 budget_us, exec_pct, load_pct;
+	bool real_pressure, heavy_pressure;
 	u32 l3_pct = 0, ddr_pct = 0;
 	u32 l3_khz = 0, ddr_khz = 0;
 
@@ -379,29 +381,44 @@ static void kfas_dcvs_update_locked(const struct kfas_mode_cfg *cfg,
 		return;
 	}
 
+	/*
+	 * Gate L3/DDR floors on genuine CPU/frame pressure rather than
+	 * perf_level alone, so light/moderate games leave bus frequency
+	 * fully to Qualcomm's native memlat/bwmon hardware monitors.
+	 */
+	budget_us = (u32)div_u64(1000000ULL,
+				 max_t(u32, 15U, g_kfas.locked_fps));
+	exec_pct = budget_us > 0 ?
+		   min_t(u32, 100U, (g_kfas.ema_exec_us * 100U) / budget_us) :
+		   0;
+	load_pct = max(exec_pct, g_kfas.max_crit_busy_pct);
+	real_pressure = (load_pct >= 55U) || (g_kfas.jank_streak >= 2);
+	heavy_pressure = (load_pct >= 68U) ||
+			 (g_kfas.jank_streak >= 3 && load_pct >= 40U);
+
 	if (g_kfas.mode == KFAS_MODE_POWERSAVE) {
-		if (rescue_or_severe)
-			l3_pct = 550;
-	} else {
-		if (rescue_or_severe) {
+		if (rescue_or_severe && real_pressure)
+			l3_pct = 500;
+	} else if (rescue_or_severe) {
+		if (real_pressure || g_kfas.mode >= KFAS_MODE_PERFORMANCE)
 			l3_pct = g_kfas.mode >= KFAS_MODE_PERFORMANCE ?
-				 850 : 780;
-			ddr_pct = g_kfas.mode == KFAS_MODE_FAST ? 780 : 650;
-		} else {
-			if (g_kfas.perf_level >= 520 ||
-			    g_kfas.jank_streak >= 1) {
-				u32 p = clamp_t(u32, g_kfas.perf_level,
-						520U, 950U);
+				 780 : 680;
+		if (real_pressure)
+			ddr_pct = g_kfas.mode == KFAS_MODE_FAST ? 650 :
+				  (g_kfas.mode == KFAS_MODE_PERFORMANCE ?
+				   550 : 500);
+	} else {
+		if (real_pressure &&
+		    (g_kfas.perf_level >= 580 || g_kfas.jank_streak >= 2)) {
+			u32 p = clamp_t(u32, g_kfas.perf_level, 580U, 950U);
 
-				l3_pct = 450U + ((p - 520U) * 400U) / 430U;
-			}
-			if (g_kfas.perf_level >= 680 ||
-			    g_kfas.jank_streak >= 2) {
-				u32 p = clamp_t(u32, g_kfas.perf_level,
-						680U, 1000U);
+			l3_pct = 400U + ((p - 580U) * 350U) / 370U;
+		}
+		if (heavy_pressure &&
+		    (g_kfas.perf_level >= 750 || g_kfas.jank_streak >= 2)) {
+			u32 p = clamp_t(u32, g_kfas.perf_level, 750U, 1000U);
 
-				ddr_pct = 400U + ((p - 680U) * 350U) / 320U;
-			}
+			ddr_pct = 350U + ((p - 750U) * 200U) / 250U;
 		}
 	}
 
@@ -783,9 +800,78 @@ void kfas_freq_on_pre_rescue_locked(void)
 	kfas_dcvs_update_locked(cfg, true);
 }
 
+/*
+ * Verify whether the render thread is burning CPU in this frame or any
+ * managed Tier 0/1 critical thread is currently runnable. Prevents idle
+ * VSync phase skips (e.g. 16ms beats at 120Hz) from firing false rescues.
+ */
+static bool kfas_frame_cpu_busy_locked(u64 budget_ns, bool *out_render_heavy)
+{
+	unsigned long flags;
+	u64 start_exec_ns, cur_exec_ns = 0, exec_so_far = 0;
+	pid_t start_tid;
+	u32 start_seq, cur_seq, i;
+	bool render_heavy = false;
+	bool crit_running = false;
+	struct task_struct *t;
+
+	cur_seq = (u32)atomic_read(&g_kfas.frame_seq);
+	raw_spin_lock_irqsave(&g_kfas.dq_lock, flags);
+	start_tid = g_kfas.dq_start_tid;
+	start_exec_ns = g_kfas.dq_start_exec_ns;
+	start_seq = g_kfas.dq_start_seq;
+	raw_spin_unlock_irqrestore(&g_kfas.dq_lock, flags);
+
+	rcu_read_lock();
+	if (start_tid > 0 && start_tid == g_kfas.render_tid &&
+	    start_seq == cur_seq) {
+		t = pid_task(find_pid_ns(start_tid, &init_pid_ns), PIDTYPE_PID);
+		if (t && pid_alive(t) && READ_ONCE(t->__state) != TASK_DEAD) {
+			cur_exec_ns = READ_ONCE(t->se.sum_exec_runtime);
+			if (cur_exec_ns >= start_exec_ns)
+				exec_so_far = cur_exec_ns - start_exec_ns;
+			if (READ_ONCE(t->__state) == TASK_RUNNING)
+				crit_running = true;
+			if (exec_so_far >= div_u64(budget_ns * 28U, 100U) ||
+			    (crit_running &&
+			     exec_so_far >= div_u64(budget_ns * 15U, 100U)))
+				render_heavy = true;
+		}
+	} else if (g_kfas.render_tid > 0) {
+		t = pid_task(find_pid_ns(g_kfas.render_tid, &init_pid_ns),
+			     PIDTYPE_PID);
+		if (t && pid_alive(t) &&
+		    READ_ONCE(t->__state) == TASK_RUNNING)
+			crit_running = true;
+	}
+
+	if (!crit_running) {
+		for (i = 0; i < g_kfas.nr_managed; i++) {
+			const struct kfas_managed_tid *m = &g_kfas.managed[i];
+
+			if (m->tier > 1 || !m->pid_ref)
+				continue;
+			t = pid_task(m->pid_ref, PIDTYPE_PID);
+			if (t && pid_alive(t) &&
+			    READ_ONCE(t->__state) == TASK_RUNNING) {
+				crit_running = true;
+				break;
+			}
+		}
+	}
+	rcu_read_unlock();
+
+	if (out_render_heavy)
+		*out_render_heavy = render_heavy;
+
+	return render_heavy || crit_running;
+}
+
 void kfas_freq_on_mid_rescue_locked(void)
 {
 	const struct kfas_mode_cfg *cfg = &g_kfas.mode_cfg[g_kfas.mode];
+	u64 budget_ns;
+	bool render_heavy = false;
 
 	if (!g_kfas.freq_inited || !g_kfas.session_active ||
 	    !g_kfas.rendering_active)
@@ -796,10 +882,16 @@ void kfas_freq_on_mid_rescue_locked(void)
 	    g_kfas.last_cpu_temp_mc > cfg->temp_thresh_mc + 3000)
 		return;
 
+	budget_ns = div_u64(NSEC_PER_SEC, max_t(u32, 15U, g_kfas.locked_fps));
+	if (!kfas_frame_cpu_busy_locked(budget_ns, &render_heavy))
+		return;
+
 	g_kfas.rescue_active = true;
 	g_kfas.mid_frame_rescues++;
 	kfas_freq_lift_ceilings_locked(cfg);
-	kfas_dcvs_update_locked(cfg, true);
+	if (render_heavy || g_kfas.max_crit_busy_pct >= 55U ||
+	    g_kfas.jank_streak >= 1)
+		kfas_dcvs_update_locked(cfg, true);
 }
 
 void kfas_freq_arm_rescue_locked(void)
@@ -1007,9 +1099,8 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 		break;
 	}
 	case KFAS_BN_CPU: {
-		u32 delta;
+		u32 delta = 0;
 
-		g_kfas.surplus_streak = 0;
 		if (frame_missed) {
 			u64 cur_over_ns = s->frame_ns > budget_ns ?
 					  (s->frame_ns - budget_ns) : 0;
@@ -1040,45 +1131,78 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 			u32 eff_base = max_t(u32, 220U, g_kfas.perf_level);
 			u32 est_delta = (((eff_base * (ratio_pm - 1000U)) /
 					  1000U) * cfg->up_gain) / 100U;
-			bool isolated_tick = (!win5_missed &&
-					      g_kfas.jank_streak == 0 &&
-					      prev_ema_frame_us <= ema_jank_us &&
-					      s->frame_ns <=
-					      div_u64(budget_ns * 215, 100U));
 			bool cpu_light_tick =
+				(s->exec_ns < div_u64(budget_ns * 42, 100U)) &&
 				(ema_exec_ns < div_u64(budget_ns * 40, 100U)) &&
-				(crit_busy < 55);
+				(crit_busy < 50U);
+			bool isolated_light_tick =
+				(!win5_missed &&
+				 g_kfas.jank_streak == 0 &&
+				 cpu_light_tick &&
+				 s->frame_ns <= div_u64(budget_ns * 215, 100U));
+			bool isolated_tick =
+				(!win5_missed &&
+				 g_kfas.jank_streak == 0 &&
+				 prev_ema_frame_us <= ema_jank_us &&
+				 s->frame_ns <= div_u64(budget_ns * 215, 100U));
 
 			g_kfas.jank_streak = min_t(u32, 10,
 						   g_kfas.jank_streak + 1);
 
-			if (!isolated_tick &&
-			    s->frame_ns > div_u64(budget_ns * 125, 100U)) {
+			if (isolated_light_tick) {
+				/*
+				 * Single non-consecutive VSync beat slip while
+				 * render and critical CPU loads are light:
+				 * hold steady without ratcheting perf_level or
+				 * locking DDR. A back-to-back miss still sees
+				 * jank_streak >= 1 and escalates immediately.
+				 */
+				g_kfas.surplus_streak /= 2;
+				g_kfas.down_cooldown = max_t(u32, 2U,
+							     cfg->down_hold_frames / 4);
+				delta = 0;
+			} else if ((!isolated_tick && !cpu_light_tick &&
+				    s->frame_ns > div_u64(budget_ns * 125, 100U)) ||
+				   s->frame_ns > div_u64(budget_ns * 215, 100U)) {
 				severe = true;
+				g_kfas.surplus_streak = 0;
 				g_kfas.down_cooldown = cfg->down_hold_frames * 4;
 				delta = clamp_t(u32,
 						max(est_delta,
 						    (over_pm * cfg->up_gain) / 100U),
 						65, 260);
-			} else if (isolated_tick && cpu_light_tick) {
+			} else if (cpu_light_tick) {
 				/*
-				 * Single isolated VSync beat while CPU load is
-				 * clearly light: nudge lightly with a short
-				 * cooldown so 1x/sec VSync skips cannot ratchet
-				 * perf_level to 1000. A second consecutive miss
-				 * still triggers immediate severe escalation.
+				 * Consecutive or 5-frame drift while sampled
+				 * CPU load still appears light (e.g. sudden
+				 * logic-thread spike before 120ms scan):
+				 * step up smoothly without slamming DDR unless
+				 * 3+ consecutive frames are missed.
 				 */
-				g_kfas.down_cooldown = max_t(u32, 4,
-							     cfg->down_hold_frames / 2);
-				delta = clamp_t(u32,
-						(over_pm * cfg->up_gain) / 480,
-						6, 18);
+				g_kfas.surplus_streak = 0;
+				if (g_kfas.jank_streak >= 3) {
+					severe = true;
+					g_kfas.down_cooldown =
+						cfg->down_hold_frames * 3;
+					delta = clamp_t(u32,
+							max(est_delta,
+							    (over_pm * cfg->up_gain) / 140U),
+							40, 140);
+				} else {
+					g_kfas.down_cooldown =
+						cfg->down_hold_frames * 2;
+					delta = clamp_t(u32,
+							(over_pm * cfg->up_gain) / 220U,
+							14, 55);
+				}
 			} else if (isolated_tick) {
+				g_kfas.surplus_streak = 0;
 				g_kfas.down_cooldown = cfg->down_hold_frames;
 				delta = clamp_t(u32,
-						(over_pm * cfg->up_gain) / 260,
-						12, 36);
+						(over_pm * cfg->up_gain) / 240U,
+						14, 42);
 			} else {
+				g_kfas.surplus_streak = 0;
 				g_kfas.down_cooldown = cfg->down_hold_frames * 3;
 				delta = clamp_t(u32,
 						max(est_delta,
@@ -1089,6 +1213,7 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 			/* Proactive headroom boost before an actual drop */
 			u32 over_pm = 0;
 
+			g_kfas.surplus_streak = 0;
 			if (ema_exec_ns > exec_ceil_ns)
 				over_pm = (u32)min_t(u64, 1000ULL,
 						     div64_u64((ema_exec_ns - exec_ceil_ns) * 1000ULL,
@@ -1102,7 +1227,9 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 			delta = clamp_t(u32, (over_pm * cfg->up_gain) / 200,
 					8, 36);
 		}
-		g_kfas.perf_level = min_t(u32, 1000, g_kfas.perf_level + delta);
+		if (delta > 0)
+			g_kfas.perf_level = min_t(u32, 1000,
+						  g_kfas.perf_level + delta);
 		break;
 	}
 	case KFAS_BN_OK:
