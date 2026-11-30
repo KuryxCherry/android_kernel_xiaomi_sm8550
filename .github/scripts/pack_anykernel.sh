@@ -73,9 +73,19 @@ cd "${AK3_DIR}"
 rm -rf .git README.md
 cp "${STAGE_IMG_DIR}/Image" ./Image
 cp "${STAGE_IMG_DIR}/vendor_dlkm.img" ./vendor_dlkm.img
-mkdir -p ./ak3_modules/first_stage ./ak3_modules/recovery
+mkdir -p ./ak3_modules/vendor_boot ./ak3_modules/first_stage
+cp -a "${PARTITIONS_DIR}/vendor_boot/lib/modules/${KERNEL_VER}/." ./ak3_modules/vendor_boot/
 cp -a "${PARTITIONS_DIR}/first_stage/lib/modules/${KERNEL_VER}/." ./ak3_modules/first_stage/
-cp -a "${PARTITIONS_DIR}/recovery/lib/modules/${KERNEL_VER}/." ./ak3_modules/recovery/
+
+# Build-time sanity checks: never ship a vendor_boot payload missing recovery modules
+test -s ./ak3_modules/vendor_boot/modules.load
+test -s ./ak3_modules/vendor_boot/modules.load.recovery
+VB_KO_CNT=$(find ./ak3_modules/vendor_boot -maxdepth 1 -name '*.ko' | wc -l)
+echo "AK3 vendor_boot payload: ${VB_KO_CNT} .ko files (load=$(wc -l < ./ak3_modules/vendor_boot/modules.load), recovery=$(wc -l < ./ak3_modules/vendor_boot/modules.load.recovery))"
+if [ "${VB_KO_CNT}" -lt 250 ]; then
+  echo "ERROR: vendor_boot unified module count (${VB_KO_CNT}) unexpectedly low! Aborting." >&2
+  exit 1
+fi
 
 cat <<EOF > anykernel.sh
 ### AnyKernel3 Unified 3-in-1 Partition Flash Script
@@ -198,6 +208,7 @@ if [ "$IMG_SZ" -le "$PART_SZ" ]; then
   IS_RO=$(blockdev --getro "$DLKM_BLK" 2>/dev/null || /system/bin/blockdev --getro "$DLKM_BLK" 2>/dev/null || echo 1);
   blockdev --setrw "$DLKM_BLK" 2>/dev/null || /system/bin/blockdev --setrw "$DLKM_BLK" 2>/dev/null || true;
   dd if="$AKHOME/vendor_dlkm.img" of="$DLKM_BLK" bs=4096 conv=fsync || abort "Flashing vendor_dlkm.img failed! Aborting...";
+  sync;
 
   SRC_SHA=$(sha256sum "$AKHOME/vendor_dlkm.img" 2>/dev/null | awk '{print $1}');
   DST_SHA=$(head -c "$IMG_SZ" "$DLKM_BLK" 2>/dev/null | sha256sum 2>/dev/null | awk '{print $1}');
@@ -234,24 +245,59 @@ ui_print " " "Phase 3/3: Updating vendor_boot ramdisk modules...";
 reset_ak;
 dump_boot;
 
+MOD_DIR_CNT=0;
+for moddir in "$RAMDISK/lib/modules" "$VENDORRD"/*/lib/modules; do
+  [ -d "$moddir" ] || continue;
+  MOD_DIR_CNT=$((MOD_DIR_CNT + 1));
+done;
+[ "$MOD_DIR_CNT" -gt 0 ] || abort "No lib/modules found inside vendor_boot! Aborting...";
+
 UPDATED_ANY=0;
 for moddir in "$RAMDISK/lib/modules" "$VENDORRD"/*/lib/modules; do
   [ -d "$moddir" ] || continue;
   UPDATED_ANY=1;
+  HAS_REC_LOAD=0;
+  [ -f "$moddir/modules.load.recovery" ] && HAS_REC_LOAD=1;
   MOD_CNT=$(wc -l < "$moddir/modules.load" 2>/dev/null || echo 0);
-  case "$moddir" in
-    *recovery*) SRC_DIR="$AKHOME/ak3_modules/recovery" ;;
-    *)
-      if [ "$MOD_CNT" -gt 200 ] 2>/dev/null; then
-        SRC_DIR="$AKHOME/ak3_modules/recovery";
-      else
-        SRC_DIR="$AKHOME/ak3_modules/first_stage";
-      fi;
-      ;;
-  esac;
-  ui_print " " "  -> Updating $(basename "$(dirname "$(dirname "$moddir")")")/lib/modules ($(basename "$SRC_DIR"))";
+  USE_REC_AS_PRIMARY=0;
+
+  if [ "$HAS_REC_LOAD" = 1 ] || [ "$MOD_DIR_CNT" -eq 1 ]; then
+    # Unified vendor_boot ramdisk (LineageOS 24.0 SM8550 standard):
+    # carries all first_stage + recovery .ko modules plus BOTH modules.load
+    # (normal boot) and modules.load.recovery (recovery / fastbootd).
+    # Also self-heals vendor_boot images previously stripped of recovery modules.
+    SRC_DIR="$AKHOME/ak3_modules/vendor_boot";
+    LABEL="vendor_boot (first_stage+recovery)";
+  else
+    case "$moddir" in
+      *recovery*)
+        SRC_DIR="$AKHOME/ak3_modules/vendor_boot";
+        USE_REC_AS_PRIMARY=1;
+        LABEL="recovery";
+        ;;
+      *)
+        if [ "$MOD_CNT" -gt 200 ] 2>/dev/null; then
+          SRC_DIR="$AKHOME/ak3_modules/vendor_boot";
+          USE_REC_AS_PRIMARY=1;
+          LABEL="recovery";
+        else
+          SRC_DIR="$AKHOME/ak3_modules/first_stage";
+          LABEL="first_stage";
+        fi;
+        ;;
+    esac;
+  fi;
+
+  ui_print " " "  -> Updating $(basename "$(dirname "$(dirname "$moddir")")")/lib/modules (${LABEL})";
   rm -f "$moddir"/*.ko "$moddir"/modules.*;
   cp -f "$SRC_DIR"/* "$moddir"/;
+  if [ "$USE_REC_AS_PRIMARY" = 1 ] && [ -f "$moddir/modules.load.recovery" ]; then
+    cp -f "$moddir/modules.load.recovery" "$moddir/modules.load";
+  fi;
+  if [ "$HAS_REC_LOAD" = 1 ] || [ "$MOD_DIR_CNT" -eq 1 ]; then
+    [ -s "$moddir/modules.load" ] || abort "Missing modules.load in vendor_boot! Aborting...";
+    [ -s "$moddir/modules.load.recovery" ] || abort "Missing modules.load.recovery in vendor_boot! Aborting...";
+  fi;
   set_perm_recursive 0 0 755 644 "$moddir";
 done;
 [ "$UPDATED_ANY" = 1 ] || abort "No lib/modules found inside vendor_boot! Aborting...";

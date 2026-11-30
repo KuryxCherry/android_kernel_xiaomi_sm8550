@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+from typing import Optional
 
 # Aligned with LineageOS 24.0 android_device_xiaomi_<device>/BoardConfig.mk
 # (common modules including cs35l41_dlkm.ko come from sm8550-common/modules.load.*)
@@ -50,6 +51,16 @@ DEVICE_RECOVERY_EXTRAS = {
 }
 
 
+def dedup_preserve_order(items: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
 def read_module_list(path: str) -> list[str]:
     result: list[str] = []
     with open(path, encoding="utf-8") as fh:
@@ -57,7 +68,7 @@ def read_module_list(path: str) -> list[str]:
             line = raw_line.strip()
             if line and not line.startswith("#"):
                 result.append(os.path.basename(line))
-    return result
+    return dedup_preserve_order(result)
 
 
 def collect_compiled_modules(kdir: str) -> dict[str, str]:
@@ -130,6 +141,7 @@ def stage_partition(
     kdir: str,
     out_parts: str,
     kver: str,
+    extra_load_files: Optional[dict[str, list[str]]] = None,
 ) -> str:
     part_root = os.path.join(out_parts, name)
     part_kdir = os.path.join(part_root, "lib", "modules", kver)
@@ -167,9 +179,16 @@ def stage_partition(
         os.remove(os.path.join(part_kdir, filename))
 
     with open(os.path.join(part_kdir, "modules.load"), "w", encoding="utf-8") as fh:
-        for mod in load_order:
+        for mod in dedup_preserve_order(load_order):
             if mod in all_kos:
                 fh.write(f"{mod}\n")
+
+    if extra_load_files:
+        for fname, flist in extra_load_files.items():
+            with open(os.path.join(part_kdir, fname), "w", encoding="utf-8") as fh:
+                for mod in dedup_preserve_order(flist):
+                    if mod in all_kos:
+                        fh.write(f"{mod}\n")
     return part_kdir
 
 
@@ -198,18 +217,46 @@ def main() -> int:
         if mod not in recovery_load:
             recovery_load.append(mod)
 
+    vb_union_seed = dedup_preserve_order(first_stage_load + recovery_load)
+
     fs_mods, fs_missing = expand_with_deps(first_stage_load, all_kos, deps)
     rec_mods, rec_missing = expand_with_deps(recovery_load, all_kos, deps)
+    vb_mods, vb_missing = expand_with_deps(vb_union_seed, all_kos, deps)
     dlkm_mods, dlkm_missing = expand_with_deps(vendor_dlkm_load, all_kos, deps)
 
+    # LineageOS 24.0 SM8550 uses a single unified vendor_boot platform ramdisk
+    # carrying all first_stage + recovery .ko modules alongside both
+    # modules.load (normal boot) and modules.load.recovery (recovery / fastbootd).
+    stage_partition(
+        "vendor_boot",
+        vb_mods,
+        first_stage_load,
+        "/lib/modules/",
+        all_kos,
+        kdir,
+        args.out_parts,
+        args.kver,
+        extra_load_files={"modules.load.recovery": recovery_load},
+    )
     stage_partition("first_stage", fs_mods, first_stage_load, "/lib/modules/", all_kos, kdir, args.out_parts, args.kver)
-    stage_partition("recovery", rec_mods, recovery_load, "/lib/modules/", all_kos, kdir, args.out_parts, args.kver)
+    stage_partition(
+        "recovery",
+        rec_mods,
+        recovery_load,
+        "/lib/modules/",
+        all_kos,
+        kdir,
+        args.out_parts,
+        args.kver,
+        extra_load_files={"modules.load.recovery": recovery_load},
+    )
     stage_partition("vendor_dlkm", dlkm_mods, vendor_dlkm_load, "/vendor_dlkm/lib/modules/", all_kos, kdir, args.out_parts, args.kver)
 
     report = [
         f"Kernel Release: {args.kver}",
         f"Device: {args.device}",
         f"Total compiled .ko files: {len(all_kos)}",
+        f"vendor_boot unified: {len(vb_mods)} modules (load={len(first_stage_load)}, recovery={len(recovery_load)}, missing={len(vb_missing)})",
         f"vendor_boot first_stage: {len(fs_mods)} modules (missing: {len(fs_missing)})",
         f"vendor_boot recovery: {len(rec_mods)} modules (missing: {len(rec_missing)})",
         f"vendor_dlkm: {len(dlkm_mods)} modules (missing: {len(dlkm_missing)})",
@@ -218,6 +265,8 @@ def main() -> int:
         report.append("Missing first_stage: " + ", ".join(fs_missing))
     if rec_missing:
         report.append("Missing recovery: " + ", ".join(rec_missing))
+    if vb_missing:
+        report.append("Missing vendor_boot: " + ", ".join(vb_missing))
     if dlkm_missing:
         report.append("Missing vendor_dlkm: " + ", ".join(dlkm_missing))
 
@@ -226,7 +275,7 @@ def main() -> int:
     with open(args.report, "w", encoding="utf-8") as fh:
         fh.write(text)
 
-    if fs_missing or rec_missing or dlkm_missing:
+    if fs_missing or rec_missing or vb_missing or dlkm_missing:
         sys.stderr.write("ERROR: Required modules missing! Aborting package build.\n")
         return 1
     return 0
