@@ -29,6 +29,13 @@
 
 ## 二、详细变更日志（按时间倒序）
 
+### 2026-11-30
+
+- **`6e7f16151c`** — `ci(ak3): preserve unified vendor_boot recovery modules and modules.load.recovery`
+  - **改动文件**：`.github/scripts/stage_modules.py`、`.github/scripts/pack_anykernel.sh`
+  - **根因与修复**：LineageOS 24.0 在 SM8550（`socrates`/`vermeer`/`fuxi`/`nuwa`）采用 `BOARD_EXCLUDE_KERNEL_FROM_RECOVERY_IMAGE := true`，`recovery` 分区不含任何 `.ko` 模块，而 `vendor_boot` 仅含单个 `platform` ramdisk，同时存放全部 326 个 `first_stage + recovery` 驱动以及 `modules.load`（101 行，正常开机）与 `modules.load.recovery`（326 行，Recovery/`fastbootd` 启动）。旧版 `pack_anykernel.sh` 仅按 `modules.load` 行数（`101 ≤ 200`）判定，误删了 `modules.load.recovery` 与 225 个 Recovery 必需驱动（UFS PHY、显示、触控、PMIC/GLINK 等），导致 Recovery 与 `fastbootd` 卡在第一屏。现改为在 `stage_modules.py` 统一构建含双加载清单的 `vendor_boot` 模块树，并在 `pack_anykernel.sh` 增设编译期断言与单目录自愈逻辑（兼顾分拆多 ramdisk 布局），彻底修复 Recovery/`fastbootd` 启动。
+  - **回退说明（还原原厂内核正确姿势）**：`vendor_dlkm` 属 `super` 逻辑动态分区，不可在 Bootloader Fastboot 直接刷写，需在 `fastbootd` 下刷入（`fastboot flash boot boot.img && fastboot flash vendor_boot vendor_boot.img && fastboot reboot fastboot && fastboot flash vendor_dlkm vendor_dlkm.img`）。
+
 ### 2026-11-28
 
 - **`c92a22bda8`** — `sched/walt: extend WALT_BINDER_MVP inheritance for sync UI IPC`（**可按需调整项**）
