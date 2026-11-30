@@ -5028,6 +5028,26 @@ static void walt_do_sched_yield(void *unused, struct rq *rq)
 		per_cpu(rt_task_arrival_time, cpu_of(rq)) = 0;
 }
 
+#ifdef CONFIG_UCLAMP_TASK
+static void android_rvh_uclamp_eff_get(void *unused, struct task_struct *p,
+				       enum uclamp_id clamp_id,
+				       struct uclamp_se *uclamp_max,
+				       struct uclamp_se *uclamp_eff, int *ret)
+{
+	if (unlikely(walt_disabled))
+		return;
+
+	if (clamp_id != UCLAMP_MIN)
+		return;
+
+	if (!walt_is_bg_prio_task(p))
+		return;
+
+	memset(uclamp_eff, 0, sizeof(*uclamp_eff));
+	*ret = 1;
+}
+#endif
+
 static void register_walt_hooks(void)
 {
 	register_trace_android_rvh_wake_up_new_task(android_rvh_wake_up_new_task, NULL);
@@ -5058,6 +5078,9 @@ static void register_walt_hooks(void)
 	register_trace_cpu_frequency_limits(walt_cpu_frequency_limits, NULL);
 	register_trace_android_rvh_do_sched_yield(walt_do_sched_yield, NULL);
 	register_trace_android_rvh_update_thermal_stats(android_rvh_update_thermal_stats, NULL);
+#ifdef CONFIG_UCLAMP_TASK
+	register_trace_android_rvh_uclamp_eff_get(android_rvh_uclamp_eff_get, NULL);
+#endif
 }
 
 atomic64_t walt_irq_work_lastq_ws;

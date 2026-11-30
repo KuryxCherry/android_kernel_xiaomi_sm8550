@@ -250,7 +250,7 @@ static inline bool _walt_can_migrate_task(struct task_struct *p, int dst_cpu,
 			return false;
 		if (walt_pipeline_low_latency_task(p))
 			return false;
-		if (!force && walt_get_rtg_status(p))
+		if (!force && walt_get_rtg_status(p) && !walt_is_bg_prio_task(p))
 			return false;
 		if (!force && !task_fits_max(p, dst_cpu))
 			return false;

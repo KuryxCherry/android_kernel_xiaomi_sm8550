@@ -70,6 +70,7 @@ unsigned int sysctl_sched_min_task_util_for_colocation = 35;
 unsigned int sysctl_sched_many_wakeup_threshold = WALT_MANY_WAKEUP_DEFAULT;
 const int sched_user_hint_max = 1000;
 unsigned int sysctl_walt_rtg_cfs_boost_prio = 99; /* disabled by default */
+unsigned int sysctl_sched_bg_prio_filter = 130; /* nice >= 10, 0 disables */
 unsigned int sysctl_sched_sync_hint_enable = 1;
 unsigned int sysctl_panic_on_walt_bug = walt_debug_initial_values();
 unsigned int sysctl_sched_suppress_region2;
@@ -87,6 +88,31 @@ struct cluster_freq_relation cluster_arr[3][6];
 
 /* range is [1 .. INT_MAX] */
 static int sysctl_task_read_pid = 1;
+
+static int sched_bg_prio_filter_handler(struct ctl_table *table, int write,
+					void __user *buffer, size_t *lenp,
+					loff_t *ppos)
+{
+	int ret;
+	unsigned int val;
+	struct ctl_table tmp = {
+		.data	= &val,
+		.maxlen	= sizeof(val),
+		.mode	= table->mode,
+	};
+
+	val = READ_ONCE(sysctl_sched_bg_prio_filter);
+	ret = proc_douintvec(&tmp, write, buffer, lenp, ppos);
+	if (ret || !write)
+		return ret;
+
+	/* Allow 0 (disabled) or low-priority CFS range [124..139] (nice +4..+19) */
+	if (val && (val < 124 || val >= MAX_PRIO))
+		return -EINVAL;
+
+	WRITE_ONCE(sysctl_sched_bg_prio_filter, val);
+	return 0;
+}
 
 static int walt_proc_group_thresholds_handler(struct ctl_table *table, int write,
 				       void __user *buffer, size_t *lenp,
@@ -1087,6 +1113,13 @@ struct ctl_table walt_table[] = {
 		.proc_handler	= sched_ignore_cluster_handler,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_INT_MAX,
+	},
+	{
+		.procname	= "sched_bg_prio_filter",
+		.data		= &sysctl_sched_bg_prio_filter,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= sched_bg_prio_filter_handler,
 	},
 	{ }
 };

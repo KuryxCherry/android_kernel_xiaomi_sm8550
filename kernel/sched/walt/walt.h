@@ -254,6 +254,7 @@ extern int cpufreq_walt_reset_adaptive_freq(unsigned int cpu);
 #define WALT_MANY_WAKEUP_DEFAULT 1000
 extern unsigned int sysctl_sched_many_wakeup_threshold;
 extern unsigned int sysctl_walt_rtg_cfs_boost_prio;
+extern unsigned int sysctl_sched_bg_prio_filter;
 extern __read_mostly unsigned int sysctl_sched_force_lb_enable;
 extern const int sched_user_hint_max;
 extern unsigned int sysctl_sched_dynamic_tp_enable;
@@ -572,12 +573,37 @@ static inline bool kfas_is_contained_task(struct task_struct *p)
 }
 #endif
 
+/*
+ * Identify Android background-priority CFS threads (default prio >= 130,
+ * i.e. nice >= 10) without an explicit per-task uclamp_min request so
+ * cgroup-wide top-app boost hints (uclamp.min / latency_sensitive / RTG
+ * skip_min / sched_boost) do not pull low-priority workers onto gold/prime
+ * cores. Uses dynamic p->prio so PI/Binder priority inheritance automatically
+ * restores normal boost behavior.
+ */
+static inline bool walt_is_bg_prio_task(struct task_struct *p)
+{
+	unsigned int thresh = READ_ONCE(sysctl_sched_bg_prio_filter);
+
+	if (unlikely(!thresh) || likely(p->prio < (int)thresh) ||
+	    unlikely(is_idle_task(p)))
+		return false;
+
+#ifdef CONFIG_UCLAMP_TASK
+	if (p->uclamp_req[UCLAMP_MIN].user_defined ||
+	    p->uclamp_req[UCLAMP_MIN].value > 0)
+		return false;
+#endif
+	return true;
+}
+
 static inline enum sched_boost_policy task_boost_policy(struct task_struct *p)
 {
 	enum sched_boost_policy policy;
 
 	if (likely(boost_policy == SCHED_BOOST_NONE) ||
-	    kfas_is_contained_task(p))
+	    kfas_is_contained_task(p) ||
+	    walt_is_bg_prio_task(p))
 		return SCHED_BOOST_NONE;
 
 	policy = task_sched_boost(p) ? boost_policy : SCHED_BOOST_NONE;
@@ -597,7 +623,7 @@ static inline enum sched_boost_policy task_boost_policy(struct task_struct *p)
 
 static inline bool walt_uclamp_boosted(struct task_struct *p)
 {
-	if (kfas_is_contained_task(p))
+	if (kfas_is_contained_task(p) || walt_is_bg_prio_task(p))
 		return false;
 
 	return ((uclamp_eff_value(p, UCLAMP_MIN) > 0) &&
@@ -681,6 +707,10 @@ static inline unsigned long uclamp_task_util(struct task_struct *p)
 	if (kfas_is_contained_task(p))
 		return min_t(unsigned long, task_util_est(p),
 			     (unsigned long)p->uclamp_req[UCLAMP_MAX].value);
+
+	if (walt_is_bg_prio_task(p))
+		return min_t(unsigned long, task_util_est(p),
+			     uclamp_eff_value(p, UCLAMP_MAX));
 
 	return clamp(task_util_est(p),
 		     uclamp_eff_value(p, UCLAMP_MIN),
@@ -790,6 +820,9 @@ static inline bool walt_should_kick_upmigrate(struct task_struct *p, int cpu)
 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
 	struct walt_related_thread_group *rtg = wts->grp;
 
+	if (walt_is_bg_prio_task(p))
+		return false;
+
 	if (is_suh_max() && rtg && rtg->id == DEFAULT_CGROUP_COLOC_ID &&
 			    rtg->skip_min && wts->unfilter)
 		return is_min_cluster_cpu(cpu);
@@ -829,7 +862,7 @@ static inline bool task_fits_capacity(struct task_struct *p,
 	 */
 	if (src_wrq->cluster->id > dst_wrq->cluster->id) {
 		margin = sched_capacity_margin_down[cpu];
-		if (task_in_related_thread_group(p)) {
+		if (task_in_related_thread_group(p) && !walt_is_bg_prio_task(p)) {
 			if (is_min_cluster_cpu(cpu))
 				margin = max(margin, sysctl_sched_early_down[0]);
 			else if (!is_max_cluster_cpu(cpu))
@@ -837,7 +870,7 @@ static inline bool task_fits_capacity(struct task_struct *p,
 		}
 	} else {
 		margin = sched_capacity_margin_up[task_cpu(p)];
-		if (task_in_related_thread_group(p)) {
+		if (task_in_related_thread_group(p) && !walt_is_bg_prio_task(p)) {
 			if (is_min_cluster_cpu(task_cpu(p)))
 				margin = max(margin, sysctl_sched_early_up[0]);
 			else if (!is_max_cluster_cpu(task_cpu(p)))
@@ -865,8 +898,9 @@ static inline bool task_fits_max(struct task_struct *p, int cpu)
 	} else { /* mid cap cpu */
 		if (task_boost > TASK_BOOST_ON_MID)
 			return false;
-		if (!task_in_related_thread_group(p) && p->prio >= 124)
-			/* a non topapp low prio task fits on gold */
+		if ((!task_in_related_thread_group(p) && p->prio >= 124) ||
+		    walt_is_bg_prio_task(p))
+			/* a low prio task fits on gold */
 			return true;
 	}
 

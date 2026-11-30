@@ -81,9 +81,10 @@ static inline bool task_demand_fits(struct task_struct *p, int cpu)
 	if (is_max_cluster_cpu(cpu))
 		return true;
 
-	if (!task_in_related_thread_group(p) && p->prio >= 124 &&
+	if (((!task_in_related_thread_group(p) && p->prio >= 124) ||
+	     walt_is_bg_prio_task(p)) &&
 			!is_min_cluster_cpu(cpu) && !is_max_cluster_cpu(cpu)) {
-		/* a non topapp low prio task fits on gold */
+		/* a low prio task fits on gold */
 		return true;
 	}
 	return task_fits_capacity(p, capacity, cpu);
@@ -144,6 +145,9 @@ static unsigned long cpu_util_without(int cpu, struct task_struct *p)
 static inline bool walt_task_skip_min_cpu(struct task_struct *p)
 {
 	struct walt_task_struct *wts = (struct walt_task_struct *) p->android_vendor_data1;
+
+	if (walt_is_bg_prio_task(p))
+		return false;
 
 	return (sched_boost_type != CONSERVATIVE_BOOST) &&
 		walt_get_rtg_status(p) && (wts->unfilter ||
@@ -1007,7 +1011,7 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 
 
 	rcu_read_lock();
-	if (!kfas_is_contained_task(p))
+	if (!kfas_is_contained_task(p) && !walt_is_bg_prio_task(p))
 		need_idle |= uclamp_latency_sensitive(p);
 
 	fbt_env.fastpath = 0;
