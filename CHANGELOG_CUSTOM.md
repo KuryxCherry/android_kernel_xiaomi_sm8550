@@ -21,13 +21,22 @@
 | **内存与 ZRAM** | **MGLRU** 默认启用且 `min_ttl_ms=1000`；移植上游 **Linux 6.6 LTS `zsmalloc`**（12 级 fullness 分组、可配置页链 `CONFIG_ZSMALLOC_CHAIN_SIZE=8`、简化锁模型与 `local_lock_t` 每核映射锁）；纯上游 **LZ4 v1.11.1**（已移除树外 `lz4armv8` NEON，原地解压自动路由 `safe_decode`，兼顾 ZRAM 高速与 EROFS 零报错）；默认 ZRAM 压缩 `lz4`；**ZRAM Writeback** 与内存追踪接口（默认不挂载 `backing_dev`，按需启用） | `CONFIG_LRU_GEN_ENABLED=y`、`mm/vmscan.c`、`mm/zsmalloc.c`、`CONFIG_ZSMALLOC_CHAIN_SIZE=8`、`lib/lz4/`、`CONFIG_ZRAM_DEF_COMP="lz4"`、`CONFIG_ZRAM_WRITEBACK=y`、`CONFIG_ZRAM_MEMORY_TRACKING=y` |
 | **省电与唤醒** | **RCU_LAZY** 默认启用；**省电工作队列**默认开启；唤醒/定时/PCI PME 省电微调；静默 AVC audit 与 Binder 调试日志 | `# CONFIG_RCU_LAZY_DEFAULT_OFF is not set`、`CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`、`security/lsm_audit.c`、`drivers/android/binder.c` |
 | **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
-| **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复、`uclamp` 频导回调）；扩展同步 Binder `WALT_BINDER_MVP` 低延迟继承覆盖 AOSP/LineageOS 关键 UI 渲染链路 | `kernel/sched/{idle,rt,fair}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl}.c`、`kernel/sched/walt/walt.h` |
+| **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复、`uclamp` 频导回调）；扩展同步 Binder `WALT_BINDER_MVP` 低延迟继承覆盖 AOSP/LineageOS 关键 UI 渲染链路；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
 | **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
 
 ---
 
 ## 二、详细变更日志（按时间倒序）
+
+### 2026-12-01
+
+- **`6bec1bc341`** — `sched/walt: filter background-priority threads from cgroup uclamp/boost inflation`（**可随时热关/单撤**）
+  - **改动文件**：`kernel/sched/walt/walt.h`、`kernel/sched/walt/walt.c`、`kernel/sched/walt/walt_cfs.c`、`kernel/sched/walt/walt_lb.c`、`kernel/sched/walt/sysctl.c`
+  - **内容**：针对 PowerHAL `INTERACTION`/`LAUNCH` 期间将 `top-app`/`foreground` `cpu.uclamp.min` 抬至 `30%~50%`、置 `latency_sensitive=1` 并清零 `sched_min_task_util_for_uclamp`，导致前台进程内 Android 后台优先级线程（`THREAD_PRIORITY_BACKGROUND`，`nice >= 10`，`prio >= 130`）被批量推上中大核/超大核并拉高小/中核频点地板的问题，在 `sched_walt` 模块内新增 `/proc/sys/walt/sched_bg_prio_filter`（默认 `130`，支持写 `0` 实时关闭或 `124..139` 调节）与动态优先级判定 `walt_is_bg_prio_task()`（读取动态 `p->prio`，发生 PI/Binder 优先级继承时自动恢复升压；显式逐线程设置 `uclamp_min` 时不干涉）：
+    - 挂载 `android_rvh_uclamp_eff_get` 在源头剔除命中的 CFS 线程对 cgroup `UCLAMP_MIN` 的继承，避免回落小核后触发 A510 频点钳位或无效 `WALT_CPUFREQ_UCLAMP` 回调；
+    - 在 WALT 选核与均衡路径跳过 cgroup `boost`、`uclamp` 升压、`latency_sensitive`、RTG `skip_min`、`sched_early_up/down` 提前迁移阈值与金核向超大核溢出，同时保留 `uclamp_max` 不变并在 `walt_lb` 放行轻载回迁小核，重负载仍由 EAS 自然溢出中核。
+  - **运行时控制 / 回退**：`echo 0 > /proc/sys/walt/sched_bg_prio_filter` 实时关闭对照；源码回退 `git revert 6bec1bc341`。
 
 ### 2026-11-30
 
@@ -215,6 +224,7 @@
 
 | 状态 | 特性 | Commit SHA | 说明与后续调整方式 |
 | :--- | :--- | :--- | :--- |
+| **已合入（可随时热关/单撤）** | WALT 后台优先级去 cgroup 升压过滤（`sched_bg_prio_filter`） | `6bec1bc341` | 过滤 `prio >= 130`（`nice >= 10`）且无逐线程 `uclamp_min` 的后台线程免受 `top-app`/`foreground` 升压广播误伤；运行时写 `0` 至 `/proc/sys/walt/sched_bg_prio_filter` 即时回退原版行为，或 `git revert 6bec1bc341` 撤回 |
 | **已合入（可随时单撤）** | WALT `uclamp` 频导回调（`WALT_CPUFREQ_UCLAMP`） | `b2b9f26eb8` | 入队/出队 `rq` `uclamp` 变化即触发调频回调，响应更跟手；若实测功耗或抖频不理想，执行 `git revert b2b9f26eb8` 即可无损撤回 |
 | **已合入（可随时微调）** | 同步 Binder UI `WALT_BINDER_MVP` 补盲 | `c92a22bda8` | 覆盖 AOSP/LineageOS 同步 UI/RT Binder 链路，受 3ms 时间片与 500ms/100ms 节流保护；如需收紧/放宽触发门槛或撤回，直接调整或 `git revert c92a22bda8` |
 | **待观察（暂未合入）** | 同核竞争抢占优化（BORE / EEVDF 思路） | — | 仅影响同核 CFS 抢占顺序、不干涉 WALT 选核/调频；待当前版本实测确认重并发前台是否仍有痛点后再做 A/B 评估 |
@@ -250,4 +260,5 @@
   cat /sys/block/zram0/comp_algorithm                             # 应包含 [lz4]
   ls /sys/block/zram0/backing_dev                                 # 应存在（ZRAM Writeback 接口）
   cat /dev/blkio/background/blkio.ssg.max_available_ratio         # 应为 25
+  cat /proc/sys/walt/sched_bg_prio_filter                         # 应为 130（写 0 实时关闭对照）
   ```
