@@ -1,9 +1,8 @@
 #!/system/bin/sh
-# Unified control backend for KFAS & Daily Scheduler Controller WebUI & CLI (v2.0.0).
+# Standalone control backend for KFAS Controller WebUI & CLI.
 
 MODDIR="${0%/*}"
 KFAS_DIR="/sys/kernel/kfas"
-DAILY_TUNE="$MODDIR/daily_tune.sh"
 USER_DIR="/sdcard/Android/kfas"
 GAMES_CONF="$USER_DIR/games.conf"
 TUNING_CONF="$USER_DIR/tuning.conf"
@@ -48,7 +47,6 @@ case "$cmd" in
 snapshot)
     echo "===META==="
     echo "kernel=$(uname -r)"
-    echo "mod_ver=$(awk -F= '$1=="version"{print $2}' "$MODDIR/module.prop" 2>/dev/null)"
     if [ -d "$KFAS_DIR" ]; then
         echo "kfas_present=1"
     else
@@ -67,7 +65,7 @@ snapshot)
     echo "vip_comms=$(read_node vip_comms)"
     echo "probes=$(read_node probes)"
     echo "target=$(read_node target)"
-    [ -r "$DAILY_TUNE" ] && sh "$DAILY_TUNE" status 2>/dev/null
+    echo "bg_prio_filter=$(cat "$BG_FILTER_NODE" 2>/dev/null)"
     echo "===STATUS==="
     read_node status
     echo "===THREADS==="
@@ -79,17 +77,6 @@ snapshot)
     echo "===LOG==="
     [ -r "$LOG_FILE" ] && tail -n 30 "$LOG_FILE"
     echo "===END==="
-    ;;
-
-daily-profile)
-    prof="$1"
-    case "$prof" in
-        stock|powersave|balance|performance) ;;
-        *) echo "invalid daily_profile: $prof" >&2; exit 1 ;;
-    esac
-    persist_kv "daily_profile" "$prof"
-    sh "$DAILY_TUNE" apply "$prof" || exit 1
-    echo "$prof"
     ;;
 
 bg-filter)
@@ -106,10 +93,6 @@ bg-filter)
     fi
     persist_kv "bg_prio_filter" "$val"
     echo "$val"
-    ;;
-
-mount-check)
-    sh "$DAILY_TUNE" mount-check
     ;;
 
 set)
@@ -209,7 +192,6 @@ resolve-probes)
 detach)
     [ -w "$KFAS_DIR/target" ] && echo 0 > "$KFAS_DIR/target"
     [ -w "$KFAS_DIR/daily_pid" ] && echo 0 > "$KFAS_DIR/daily_pid"
-    [ -r "$DAILY_TUNE" ] && sh "$DAILY_TUNE" game-exit >/dev/null 2>&1 || true
     echo "detached"
     ;;
 
@@ -236,37 +218,27 @@ restart-watcher)
     ;;
 
 apply-saved)
-    saved_daily=""
-    if [ -f "$TUNING_CONF" ]; then
-        while read -r k v rest; do
-            [ -n "$k" ] || continue
-            case "$k" in
-                daily_profile)
-                    saved_daily="$v"
-                    ;;
-                bg_prio_filter)
-                    [ -w "$BG_FILTER_NODE" ] && printf '%s\n' "$v" > "$BG_FILTER_NODE" 2>/dev/null
-                    ;;
-                enable|mode|placement_enable|contain_workers|unpause_big|daily_enable|dcvs_enable|vip_comms)
-                    [ -w "$KFAS_DIR/$k" ] && printf '%s\n' "$v" > "$KFAS_DIR/$k" 2>/dev/null
-                    ;;
-                tune:*)
-                    m=$(printf '%s' "$k" | cut -d: -f2)
-                    p=$(printf '%s' "$k" | cut -d: -f3)
-                    [ -w "$KFAS_DIR/tuning" ] && printf '%s %s %s\n' "$m" "$p" "$v" > "$KFAS_DIR/tuning" 2>/dev/null
-                    ;;
-            esac
-        done < "$TUNING_CONF"
-    fi
-    case "$saved_daily" in
-        stock|powersave|balance|performance) ;;
-        *) saved_daily="balance" ;;
-    esac
-    [ -r "$DAILY_TUNE" ] && sh "$DAILY_TUNE" apply "$saved_daily" 2>/dev/null || true
+    [ -f "$TUNING_CONF" ] || exit 0
+    while read -r k v rest; do
+        [ -n "$k" ] || continue
+        case "$k" in
+            bg_prio_filter)
+                [ -w "$BG_FILTER_NODE" ] && printf '%s\n' "$v" > "$BG_FILTER_NODE" 2>/dev/null
+                ;;
+            enable|mode|placement_enable|contain_workers|unpause_big|daily_enable|dcvs_enable|vip_comms)
+                [ -w "$KFAS_DIR/$k" ] && printf '%s\n' "$v" > "$KFAS_DIR/$k" 2>/dev/null
+                ;;
+            tune:*)
+                m=$(printf '%s' "$k" | cut -d: -f2)
+                p=$(printf '%s' "$k" | cut -d: -f3)
+                [ -w "$KFAS_DIR/tuning" ] && printf '%s %s %s\n' "$m" "$p" "$v" > "$KFAS_DIR/tuning" 2>/dev/null
+                ;;
+        esac
+    done < "$TUNING_CONF"
     ;;
 
 *)
-    echo "usage: kfas_ctl.sh <snapshot|daily-profile|bg-filter|mount-check|set|tune|reset-tuning|game-set|game-del|list-apps|resolve-probes|detach|restart-watcher|apply-saved>" >&2
+    echo "usage: kfas_ctl.sh <snapshot|bg-filter|set|tune|reset-tuning|game-set|game-del|list-apps|resolve-probes|detach|restart-watcher|apply-saved>" >&2
     exit 1
     ;;
 esac

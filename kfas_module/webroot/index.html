@@ -322,22 +322,6 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
     <div class="card">
       <div class="head">
         <div>
-          <div class="title">日用调度</div>
-          <div class="sub" id="daily-desc">读取日用策略中...</div>
-        </div>
-        <span class="pill muted" id="daily-pill"><span class="dot"></span><span id="daily-text">--</span></span>
-      </div>
-      <div class="seg" id="daily-grid">
-        <button data-dprof="stock">原厂</button>
-        <button data-dprof="powersave">省电</button>
-        <button data-dprof="balance">均衡</button>
-        <button data-dprof="performance">性能</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="head">
-        <div>
           <span class="pill muted" id="state-pill"><span class="dot"></span><span id="state-text">读取中</span></span>
           <div class="sub" id="session-desc">等待内核状态...</div>
         </div>
@@ -677,32 +661,8 @@ const fmtMs = us => { const v = Number(us); return isFinite(v) && v > 0 ? (v / 1
 
 function renderAll() {
   const m = state.meta, st = state.status, present = m.kfas_present === '1';
-  $('kfas-ver').textContent = m.mod_ver || (st.version ? ('v' + st.version) : 'offline');
+  $('kfas-ver').textContent = st.version ? ('v' + st.version) : 'offline';
   $('offline-banner').style.display = present ? 'none' : 'block';
-
-  // Daily scheduler card
-  const dprof = m.daily_profile || 'balance';
-  const dNames = { stock: '原厂直通', powersave: '省电生效', balance: '均衡生效', performance: '性能生效' };
-  const inGame = m.daily_in_game === '1';
-  const leaks = Number(m.mount_leaks || 0);
-  const dPill = $('daily-pill');
-  if (inGame) {
-    dPill.className = 'pill warn'; $('daily-text').textContent = '游戏让位中';
-  } else if (dprof === 'stock') {
-    dPill.className = 'pill muted'; $('daily-text').textContent = dNames.stock;
-  } else {
-    dPill.className = 'pill ok'; $('daily-text').textContent = dNames[dprof] || dprof;
-  }
-  const limParts = (m.min_freq_limit || '').split('/').map(x => Number(x) || 0);
-  const limTxt = (limParts.length === 3 && limParts[0] > 0)
-    ? limParts.map(x => Math.round(x / 1000)).join('/') + 'M'
-    : '未限幅';
-  const plTxt = m.conservative_pl === '1' ? '保守PL' : '原厂PL';
-  const leakTxt = leaks === 0 ? '挂载 0 残留' : ('挂载残留 ' + leaks);
-  $('daily-desc').textContent = '底频护栏 ' + limTxt + ' · ' + plTxt + ' · ' + leakTxt;
-  document.querySelectorAll('#daily-grid button').forEach(b => {
-    b.classList.toggle('active', b.dataset.dprof === dprof);
-  });
 
   // Kernel bg prio filter chips
   const bgf = m.bg_prio_filter !== undefined && m.bg_prio_filter !== '' ? m.bg_prio_filter : '--';
@@ -815,8 +775,7 @@ function renderAll() {
   $('foot-meta').textContent = kshort +
     ' · 哨兵 ' + (m.watcher_pid && m.watcher_pid !== '0' ? '✓' : '✕') +
     ' · WALT ' + (waltOk ? '✓' : '✕') +
-    ' · DCVS ' + (dcvsOk ? '✓' : '✕') +
-    ' · 挂载 ' + (Number(m.mount_leaks || 0) === 0 ? '0' : m.mount_leaks);
+    ' · DCVS ' + (dcvsOk ? '✓' : '✕');
 
   // Switches
   $('sw-enable').checked = m.enable === '1';
@@ -994,24 +953,6 @@ document.querySelectorAll('nav.tabs button').forEach(b => {
     document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
     b.classList.add('active');
     $(b.dataset.tab).classList.add('active');
-  };
-});
-
-let dailyBusy = false;
-document.querySelectorAll('#daily-grid button').forEach(b => {
-  b.onclick = async () => {
-    if (dailyBusy) return;
-    dailyBusy = true;
-    toast('正在切换日用档位：' + b.textContent + '...');
-    try {
-      await ctl('daily-profile', b.dataset.dprof);
-      toast('日用调度已切至 ' + b.textContent);
-      await refresh(true);
-    } catch (e) {
-      toast('切换失败: ' + e.message);
-    } finally {
-      dailyBusy = false;
-    }
   };
 });
 
