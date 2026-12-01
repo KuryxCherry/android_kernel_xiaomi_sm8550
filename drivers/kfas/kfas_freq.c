@@ -69,7 +69,7 @@ static int cmp_cluster_cap(const void *a, const void *b)
 
 static void kfas_cluster_init_em(struct kfas_cluster *cl)
 {
-	unsigned int max_f;
+	unsigned int min_f, max_f, span;
 	u32 k;
 #ifdef CONFIG_ENERGY_MODEL
 	struct em_perf_domain *pd;
@@ -78,13 +78,15 @@ static void kfas_cluster_init_em(struct kfas_cluster *cl)
 	if (cl->nr_opps == 0)
 		return;
 
+	min_f = cl->opps[0];
 	max_f = cl->opps[cl->nr_opps - 1];
 	if (max_f == 0)
 		return;
+	span = max_f > min_f ? (max_f - min_f) : 1;
 
 	for (k = 0; k < cl->nr_opps; k++) {
 		cl->opp_cap[k] = (unsigned int)div_u64(
-			(u64)cl->opps[k] * 1000ULL + max_f / 2, max_f);
+			(u64)(cl->opps[k] - min_f) * 1000ULL + span / 2, span);
 		cl->opp_cost[k] = 0;
 	}
 	cl->opp_eff_idx = cl->nr_opps > 2 ? (cl->nr_opps * 65U) / 100U :
@@ -493,7 +495,7 @@ void kfas_freq_reset_session_locked(void)
 }
 
 static unsigned int kfas_pick_opp(const struct kfas_cluster *cl, u32 pct_1000,
-				  unsigned int floor_khz)
+				  unsigned int floor_khz, bool allow_em_skip)
 {
 	unsigned int min_f, max_f, target_khz;
 	u32 idx;
@@ -505,9 +507,9 @@ static unsigned int kfas_pick_opp(const struct kfas_cluster *cl, u32 pct_1000,
 		return cl->opps[cl->nr_opps - 1];
 
 	/*
-	 * Capacity-proportional OPP selection with ARM Energy-Model filtering:
-	 * map pct_1000 linearly onto [min_freq..max_freq] rather than raw OPP
-	 * indices, and skip any inefficient OPP whose EM cost >= a higher OPP.
+	 * Capacity-proportional OPP selection with optional ARM Energy-Model
+	 * filtering: map pct_1000 linearly onto [min_freq..max_freq] matching
+	 * opp_cap[], and optionally skip strictly inefficient sub-knee OPPs.
 	 */
 	min_f = cl->opps[0];
 	max_f = cl->opps[cl->nr_opps - 1];
@@ -523,8 +525,11 @@ static unsigned int kfas_pick_opp(const struct kfas_cluster *cl, u32 pct_1000,
 	if (idx >= cl->nr_opps)
 		idx = cl->nr_opps - 1;
 
-	if (cl->em_ready) {
-		while (idx + 1 < cl->nr_opps &&
+	if (allow_em_skip && cl->em_ready) {
+		u32 limit = cl->opp_eff_idx < cl->nr_opps ?
+			    cl->opp_eff_idx : (cl->nr_opps - 1);
+
+		while (idx < limit &&
 		       cl->opp_cost[idx] > 0 &&
 		       cl->opp_cost[idx + 1] > 0 &&
 		       cl->opp_cost[idx + 1] <= cl->opp_cost[idx])
@@ -629,80 +634,80 @@ static void kfas_apply_perf_level_locked(const struct kfas_mode_cfg *cfg,
 		u32 scaled;
 
 		if (g_kfas.nr_clusters == 1) {
-			scaled = 250 + (perf * 750) / 1000;
-			max_khz = kfas_pick_opp(cl, scaled, 0);
+			scaled = 220 + (perf * 780) / 1000;
+			max_khz = kfas_pick_opp(cl, scaled, 0, true);
 		} else if (i == 0) {
 			/*
 			 * Little cluster (A510): anchor routine ceiling on the
-			 * chip's EM efficiency knee so high-voltage tail OPPs
-			 * are avoided and heavy tasks spill cleanly onto A715.
+			 * chip's EM efficiency knee (now exact over [min..max])
+			 * so light frames track cleanly down to little_floor_khz.
 			 */
 			u32 knee_cap = (cl->em_ready &&
 					cl->opp_eff_idx < cl->nr_opps) ?
-				       cl->opp_cap[cl->opp_eff_idx] : 660U;
+				       cl->opp_cap[cl->opp_eff_idx] : 540U;
 			u32 little_cap;
 
 			if (g_kfas.mode == KFAS_MODE_POWERSAVE)
-				little_cap = knee_cap > 120U ?
-					     (knee_cap - 120U) : 480U;
+				little_cap = knee_cap > 100U ?
+					     (knee_cap - 100U) : 360U;
 			else if (g_kfas.mode == KFAS_MODE_BALANCE)
 				little_cap = knee_cap;
 			else if (g_kfas.mode == KFAS_MODE_PERFORMANCE)
-				little_cap = knee_cap + 70U;
+				little_cap = knee_cap + 80U;
 			else
-				little_cap = knee_cap + 140U;
-			little_cap = clamp_t(u32, little_cap, 480U, 860U);
+				little_cap = knee_cap + 160U;
+			little_cap = clamp_t(u32, little_cap, 350U, 860U);
 
-			scaled = 240 + (perf * (little_cap - 240)) / 1000;
+			scaled = 200 + (perf * (little_cap - 200)) / 1000;
 			if (severe_spike)
 				scaled = min_t(u32, little_cap + 120,
 					       scaled + 100);
 			max_khz = kfas_pick_opp(cl, scaled,
-						cfg->little_floor_khz);
+						cfg->little_floor_khz, false);
 		} else if (i == g_kfas.nr_clusters - 1 &&
 			   g_kfas.nr_clusters >= 3) {
 			/*
-			 * Prime cluster (X3): stay below the EM voltage cliff
-			 * until perf >= 600 or severe_spike warrants peak OPP,
-			 * keeping X3 out of its steep >2.8GHz power tail.
+			 * Prime cluster (X3): keep capped low without EM upskip
+			 * when unused by critical threads; when active, ramp
+			 * smoothly across the EM knee (~1.59 GHz) up to peak.
 			 */
 			u32 knee_cap = (cl->em_ready &&
 					cl->opp_eff_idx < cl->nr_opps) ?
 				       clamp_t(u32,
 					       cl->opp_cap[cl->opp_eff_idx],
-					       500U, 780U) : 620U;
+					       350U, 700U) : 450U;
 			bool prime_open = cfg->prime_enable &&
 					  (g_kfas.prime_in_use ||
 					   g_kfas.mode >= KFAS_MODE_PERFORMANCE ||
 					   severe_spike);
 
 			if (!prime_open) {
-				scaled = 120 + (perf * 330) / 1000;
+				scaled = 100 + (perf * 280) / 1000;
 			} else if (severe_spike) {
 				scaled = min_t(u32, 1000, perf + 140);
-			} else if (perf < 600) {
-				scaled = 180 + (perf * (knee_cap - 180)) / 600;
+			} else if (perf < 550) {
+				scaled = 140 + (perf * (knee_cap - 140)) / 550;
 			} else {
 				scaled = knee_cap +
-					 ((perf - 600) * (1000 - knee_cap)) / 400;
+					 ((perf - 550) * (1000 - knee_cap)) / 450;
 			}
-			max_khz = kfas_pick_opp(cl, scaled, 0);
+			max_khz = kfas_pick_opp(cl, scaled, 0, prime_open);
 			if (g_kfas.jank_streak >= 3 && cfg->prime_enable &&
 			    g_kfas.prime_in_use)
 				min_khz = kfas_pick_opp(cl,
-							min_t(u32, 650, scaled),
-							0);
+							min_t(u32, 600, scaled),
+							0, false);
 		} else {
-			/* Mid/Gold cluster (A715+A710 primary workhorse) */
-			scaled = 220 + (perf * 780) / 1000;
+			/* Mid/Gold cluster (A715+A710 primary FEAS workhorse) */
+			scaled = 160 + (perf * 840) / 1000;
 			if (severe_spike)
 				scaled = min_t(u32, 1000, scaled + 100);
-			max_khz = kfas_pick_opp(cl, scaled, 0);
+			max_khz = kfas_pick_opp(cl, scaled, 0, true);
 			if (g_kfas.jank_streak >= 3)
 				min_khz = kfas_pick_opp(cl,
-							min_t(u32, 650,
-							      scaled / 2 + 180),
-							0);
+							min_t(u32, 600,
+							      scaled / 2 + 160),
+							0, false);
 		}
 
 		if (min_khz > max_khz && max_khz != FREQ_QOS_MAX_DEFAULT_VALUE)
@@ -726,15 +731,15 @@ static void kfas_freq_lift_ceilings_locked(const struct kfas_mode_cfg *cfg)
 		unsigned int max_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
 
 		if (g_kfas.nr_clusters > 1 && i == 0) {
-			u32 little_cap = (g_kfas.mode == KFAS_MODE_POWERSAVE) ? 660 :
-					 (g_kfas.mode == KFAS_MODE_BALANCE) ? 780 :
-					 (g_kfas.mode == KFAS_MODE_PERFORMANCE) ? 850 : 920;
+			u32 little_cap = (g_kfas.mode == KFAS_MODE_POWERSAVE) ? 550 :
+					 (g_kfas.mode == KFAS_MODE_BALANCE) ? 680 :
+					 (g_kfas.mode == KFAS_MODE_PERFORMANCE) ? 780 : 880;
 
 			max_khz = kfas_pick_opp(cl, little_cap,
-						cfg->little_floor_khz);
+						cfg->little_floor_khz, false);
 		} else if (i == g_kfas.nr_clusters - 1 &&
 			   g_kfas.nr_clusters >= 3 && !cfg->prime_enable) {
-			max_khz = kfas_pick_opp(cl, 550, 0);
+			max_khz = kfas_pick_opp(cl, 450, 0, false);
 		}
 
 		kfas_cluster_set_limits(cl, cl->cur_min_khz, max_khz);
@@ -832,9 +837,9 @@ static bool kfas_frame_cpu_busy_locked(u64 budget_ns, bool *out_render_heavy)
 				exec_so_far = cur_exec_ns - start_exec_ns;
 			if (READ_ONCE(t->__state) == TASK_RUNNING)
 				crit_running = true;
-			if (exec_so_far >= div_u64(budget_ns * 28U, 100U) ||
+			if (exec_so_far >= div_u64(budget_ns * 35U, 100U) ||
 			    (crit_running &&
-			     exec_so_far >= div_u64(budget_ns * 15U, 100U)))
+			     exec_so_far >= div_u64(budget_ns * 20U, 100U)))
 				render_heavy = true;
 		}
 	} else if (g_kfas.render_tid > 0) {
@@ -845,7 +850,8 @@ static bool kfas_frame_cpu_busy_locked(u64 budget_ns, bool *out_render_heavy)
 			crit_running = true;
 	}
 
-	if (!crit_running) {
+	if (!crit_running &&
+	    (g_kfas.max_crit_busy_pct >= 65U || g_kfas.jank_streak >= 1)) {
 		for (i = 0; i < g_kfas.nr_managed; i++) {
 			const struct kfas_managed_tid *m = &g_kfas.managed[i];
 
@@ -864,7 +870,9 @@ static bool kfas_frame_cpu_busy_locked(u64 budget_ns, bool *out_render_heavy)
 	if (out_render_heavy)
 		*out_render_heavy = render_heavy;
 
-	return render_heavy || crit_running;
+	return render_heavy ||
+	       (crit_running &&
+		(g_kfas.max_crit_busy_pct >= 65U || g_kfas.jank_streak >= 1));
 }
 
 void kfas_freq_on_mid_rescue_locked(void)
@@ -904,13 +912,20 @@ void kfas_freq_arm_rescue_locked(void)
 
 	budget_ns = div_u64(NSEC_PER_SEC, max_t(u32, 15, g_kfas.locked_fps));
 	/*
-	 * Target-FPS-adaptive intra-frame stall deadline (~1.5x budget, margin
-	 * clamped to 2.2..12ms): ~10.4ms@144, ~12.5ms@120, ~16.7ms@90,
-	 * ~25ms@60, ~45.3ms@30. Sits above normal VSync jitter while firing
-	 * before a stalled frame misses a second scanout.
+	 * Target-FPS-adaptive intra-frame stall deadline:
+	 *  - At high refresh rates (>= 90 FPS, budget <= 12ms), place the
+	 *    deadline safely past a single normal VSync beat slip (2*budget +
+	 *    1.5ms: ~15.4ms@144, ~18.2ms@120, ~23.7ms@90) so routine 1-beat
+	 *    triple-buffer skips never rip open FEAS ceilings, while genuine
+	 *    multi-beat stalls still rescue before missing a third scanout.
+	 *  - At <= 60 FPS, keep 1.5x budget (~25ms@60, ~45ms@30).
 	 */
-	margin_ns = clamp_t(u64, budget_ns / 2, 2200000ULL, 12000000ULL);
-	deadline_ns = budget_ns + margin_ns;
+	if (budget_ns <= 12000000ULL) {
+		deadline_ns = budget_ns * 2U + 1500000ULL;
+	} else {
+		margin_ns = clamp_t(u64, budget_ns / 2, 5000000ULL, 12000000ULL);
+		deadline_ns = budget_ns + margin_ns;
+	}
 
 	now_ns = ktime_get_mono_fast_ns();
 	elapsed_ns = now_ns > g_kfas.last_frame_ts_ns ?
@@ -942,7 +957,7 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 	u32 win5_tol_pct, newest_slot;
 	u32 exec_ceil_pct, exec_hold_pct, crit_busy;
 	enum kfas_bottleneck bn = KFAS_BN_OK;
-	bool severe = false;
+	bool severe = false, boosted = false;
 	bool single_missed, win5_missed = false, frame_missed;
 	bool exec_high, exec_hold;
 
@@ -1077,12 +1092,13 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 
 	switch (bn) {
 	case KFAS_BN_SCHED: {
-		u32 bump = 28;
+		u32 bump = 24;
 
 		g_kfas.surplus_streak = 0;
-		g_kfas.down_cooldown = cfg->down_hold_frames * 3;
+		g_kfas.down_cooldown = cfg->down_hold_frames * 2;
 		g_kfas.jank_streak = min_t(u32, 10, g_kfas.jank_streak + 1);
 		g_kfas.perf_level = min_t(u32, 1000, g_kfas.perf_level + bump);
+		boosted = true;
 		if (g_kfas.placement_enable)
 			kfas_place_boost_urgent_locked();
 		break;
@@ -1131,83 +1147,83 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 			u32 eff_base = max_t(u32, 220U, g_kfas.perf_level);
 			u32 est_delta = (((eff_base * (ratio_pm - 1000U)) /
 					  1000U) * cfg->up_gain) / 100U;
-			bool cpu_light_tick =
-				(s->exec_ns < div_u64(budget_ns * 42, 100U)) &&
-				(ema_exec_ns < div_u64(budget_ns * 40, 100U)) &&
-				(crit_busy < 50U);
-			bool isolated_light_tick =
+			u32 wi, prev_misses = 0;
+			bool cpu_not_saturated =
+				(s->exec_ns < div_u64(budget_ns * 68U, 100U)) &&
+				(ema_exec_ns < div_u64(budget_ns * 65U, 100U)) &&
+				(crit_busy < exec_ceil_pct);
+			bool isolated_vsync_beat;
+			bool isolated_tick;
+
+			for (wi = 0; wi < g_kfas.win5_cnt; wi++) {
+				if (wi != newest_slot &&
+				    g_kfas.win5_ns[wi] > jank_ns)
+					prev_misses++;
+			}
+
+			isolated_vsync_beat =
 				(!win5_missed &&
 				 g_kfas.jank_streak == 0 &&
-				 cpu_light_tick &&
-				 s->frame_ns <= div_u64(budget_ns * 215, 100U));
-			bool isolated_tick =
+				 prev_misses == 0 &&
+				 cpu_not_saturated &&
+				 s->frame_ns <= div_u64(budget_ns * 215U, 100U));
+			isolated_tick =
 				(!win5_missed &&
 				 g_kfas.jank_streak == 0 &&
+				 prev_misses == 0 &&
 				 prev_ema_frame_us <= ema_jank_us &&
-				 s->frame_ns <= div_u64(budget_ns * 215, 100U));
+				 s->frame_ns <= div_u64(budget_ns * 215U, 100U));
 
 			g_kfas.jank_streak = min_t(u32, 10,
 						   g_kfas.jank_streak + 1);
 
-			if (isolated_light_tick) {
+			if (isolated_vsync_beat) {
 				/*
-				 * Single non-consecutive VSync beat slip while
-				 * render and critical CPU loads are light:
-				 * hold steady without ratcheting perf_level or
-				 * locking DDR. A back-to-back miss still sees
-				 * jank_streak >= 1 and escalates immediately.
+				 * Isolated 1-beat VSync phase skip (e.g. single
+				 * 16ms frame at 120Hz) while 5-frame window is
+				 * on target and CPU is below exec_ceil_pct:
+				 * hold perf_level steady without wiping descent
+				 * progress or locking long cooldown. Any back-
+				 * to-back miss sees jank_streak >= 1 and
+				 * escalates immediately.
 				 */
-				g_kfas.surplus_streak /= 2;
-				g_kfas.down_cooldown = max_t(u32, 2U,
-							     cfg->down_hold_frames / 4);
+				g_kfas.surplus_streak =
+					(g_kfas.surplus_streak * 3U) / 4U;
+				g_kfas.down_cooldown = max_t(u32,
+							     g_kfas.down_cooldown,
+							     2U);
 				delta = 0;
-			} else if ((!isolated_tick && !cpu_light_tick &&
-				    s->frame_ns > div_u64(budget_ns * 125, 100U)) ||
-				   s->frame_ns > div_u64(budget_ns * 215, 100U)) {
+			} else if (s->frame_ns > div_u64(budget_ns * 215U, 100U) ||
+				   g_kfas.jank_streak >= 3 ||
+				   (!isolated_tick && !cpu_not_saturated &&
+				    s->frame_ns > div_u64(budget_ns * 125U, 100U))) {
 				severe = true;
 				g_kfas.surplus_streak = 0;
-				g_kfas.down_cooldown = cfg->down_hold_frames * 4;
+				g_kfas.down_cooldown = cfg->down_hold_frames * 2;
 				delta = clamp_t(u32,
 						max(est_delta,
-						    (over_pm * cfg->up_gain) / 100U),
-						65, 260);
-			} else if (cpu_light_tick) {
-				/*
-				 * Consecutive or 5-frame drift while sampled
-				 * CPU load still appears light (e.g. sudden
-				 * logic-thread spike before 120ms scan):
-				 * step up smoothly without slamming DDR unless
-				 * 3+ consecutive frames are missed.
-				 */
-				g_kfas.surplus_streak = 0;
-				if (g_kfas.jank_streak >= 3) {
-					severe = true;
-					g_kfas.down_cooldown =
-						cfg->down_hold_frames * 3;
-					delta = clamp_t(u32,
-							max(est_delta,
-							    (over_pm * cfg->up_gain) / 140U),
-							40, 140);
-				} else {
-					g_kfas.down_cooldown =
-						cfg->down_hold_frames * 2;
-					delta = clamp_t(u32,
-							(over_pm * cfg->up_gain) / 220U,
-							14, 55);
-				}
+						    (over_pm * cfg->up_gain) / 110U),
+						55, 220);
 			} else if (isolated_tick) {
+				g_kfas.surplus_streak = 0;
+				g_kfas.down_cooldown = max_t(u32, 4U,
+							     cfg->down_hold_frames / 2);
+				delta = clamp_t(u32,
+						(over_pm * cfg->up_gain) / 240U,
+						12, 36);
+			} else {
+				/*
+				 * Consecutive 2-frame slip or 5-frame window
+				 * sag: step up proportionally with moderate
+				 * cooldown so FEAS ceiling tracks smoothly and
+				 * descends promptly once clean frames resume.
+				 */
 				g_kfas.surplus_streak = 0;
 				g_kfas.down_cooldown = cfg->down_hold_frames;
 				delta = clamp_t(u32,
-						(over_pm * cfg->up_gain) / 240U,
-						14, 42);
-			} else {
-				g_kfas.surplus_streak = 0;
-				g_kfas.down_cooldown = cfg->down_hold_frames * 3;
-				delta = clamp_t(u32,
 						max(est_delta,
-						    (over_pm * cfg->up_gain) / 130U),
-						18, 130);
+						    (over_pm * cfg->up_gain) / 160U),
+						16, 85);
 			}
 		} else {
 			/* Proactive headroom boost before an actual drop */
@@ -1227,9 +1243,11 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 			delta = clamp_t(u32, (over_pm * cfg->up_gain) / 200,
 					8, 36);
 		}
-		if (delta > 0)
+		if (delta > 0) {
 			g_kfas.perf_level = min_t(u32, 1000,
 						  g_kfas.perf_level + delta);
+			boosted = true;
+		}
 		break;
 	}
 	case KFAS_BN_OK:
@@ -1258,18 +1276,19 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 			u32 keep_streak;
 
 			/*
-			 * Level-adaptive descent pacing: shed expensive high-
-			 * voltage headroom faster when perf_level is high, and
-			 * probe gently near the low-frequency stability knee.
+			 * Level-adaptive FEAS ceiling descent: shed post-spike
+			 * high-voltage headroom briskly when perf_level >= 650
+			 * (~0.6s back to working band), and probe gently inside
+			 * the steady-state band until load sits in exec_hold.
 			 */
-			if (g_kfas.perf_level >= 700) {
-				step = min_t(u32, 36U, (step * 3) / 2);
-				keep_streak = (cfg->down_hold_frames * 2) / 3;
-			} else if (g_kfas.perf_level < 400) {
-				step = max_t(u32, 4U, (step * 3) / 4);
-				keep_streak = cfg->down_hold_frames / 4;
+			if (g_kfas.perf_level >= 650) {
+				step = clamp_t(u32, (step * 2U), 18U, 45U);
+				keep_streak = (cfg->down_hold_frames * 3U) / 4U;
+			} else if (g_kfas.perf_level < 350) {
+				step = max_t(u32, 4U, (step * 3U) / 4U);
+				keep_streak = cfg->down_hold_frames / 3U;
 			} else {
-				keep_streak = cfg->down_hold_frames / 2;
+				keep_streak = cfg->down_hold_frames / 2U;
 			}
 
 			if (g_kfas.perf_level > step)
@@ -1287,16 +1306,15 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 	 * Anti-windup load_reset after acting on a frame miss:
 	 *  - win5_missed: reset the 5-frame integrator to budget_ns so stale
 	 *    pre-boost frames cannot immediately re-trigger on the next frame.
-	 *  - single_missed: replace only this handled spike slot with budget_ns
-	 *    so a single isolated spike does not linger across the next 4 frames.
+	 *  - single_missed: replace the slot only when perf_level actually
+	 *    stepped up; keep ignored isolated VSync beats in win5_ns so a
+	 *    repeated alternating miss (e.g. 8ms/16ms/8ms/16ms) is caught.
 	 */
-	if (win5_missed) {
+	if (win5_missed || (single_missed && boosted)) {
 		u32 wi;
 
 		for (wi = 0; wi < KFAS_WIN5_SIZE; wi++)
 			g_kfas.win5_ns[wi] = budget_ns;
-	} else if (single_missed) {
-		g_kfas.win5_ns[newest_slot] = budget_ns;
 	}
 
 	/* Optional soft thermal guardrail */

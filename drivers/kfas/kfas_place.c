@@ -633,23 +633,25 @@ static void kfas_place_pass_locked(bool urgent)
 		}
 
 		/*
-		 * Keep light-load uclamp_min near the cluster EM efficiency
-		 * knee (~1.25-1.4 GHz) so WALT_CPUFREQ_UCLAMP leaves mid OPPs
-		 * free; escalate the floor only when this thread is genuinely
-		 * busy or consecutive frame drops need 0.5ms rescue headroom.
+		 * Keep uclamp_min gentle so FEAS-style scaling_max_freq ceilings
+		 * drive steady-state clocks rather than pinning mid cores to a
+		 * fixed high floor. When WALT placement pins tgt_cpu directly,
+		 * allow floors down to 160; otherwise keep >=285 above little cap.
 		 */
 		umin = cfg->crit_uclamp_min;
-		if (g_kfas.perf_level > 450 &&
-		    (t_busy >= 45 || e->demand >= 420))
-			umin += ((g_kfas.perf_level - 450) * 110) / 550;
+		if (g_kfas.perf_level > 550 &&
+		    (t_busy >= 55 || e->demand >= 480))
+			umin += ((g_kfas.perf_level - 550) * 120) / 450;
 		if (urgent || g_kfas.jank_streak >= 2)
-			umin = min_t(u32, 780, umin + 140);
+			umin = min_t(u32, 760, umin + 140);
 		if (tgt_cpu == g_kfas.topo.prime_cpu && cfg->prime_enable &&
 		    (urgent || g_kfas.jank_streak >= 2 ||
 		     (g_kfas.perf_level >= 800 &&
-		      (t_busy >= 55 || e->demand >= 560))))
-			umin = max_t(u32, umin, 480);
-		umin = clamp_t(u32, umin, 285, 860);
+		      (t_busy >= 60 || e->demand >= 560))))
+			umin = max_t(u32, umin, 440);
+		umin = clamp_t(u32, umin,
+			       (ops && ops->set_task_placement) ? 160U : 285U,
+			       860U);
 
 #if IS_ENABLED(CONFIG_SCHED_WALT)
 		boost = (urgent || g_kfas.jank_streak >= 2) ?

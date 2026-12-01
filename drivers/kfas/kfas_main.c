@@ -103,7 +103,7 @@ static void kfas_init_default_profiles(void)
 		.little_floor_khz = 844800,
 		.temp_thresh_mc = 82000,
 		.worker_uclamp_max = 280,
-		.crit_uclamp_min = 290,
+		.crit_uclamp_min = 200,
 		.prime_enable = false,
 	};
 
@@ -115,7 +115,7 @@ static void kfas_init_default_profiles(void)
 		.little_floor_khz = 1017600,
 		.temp_thresh_mc = 0,
 		.worker_uclamp_max = 350,
-		.crit_uclamp_min = 300,
+		.crit_uclamp_min = 220,
 		.prime_enable = true,
 	};
 
@@ -127,7 +127,7 @@ static void kfas_init_default_profiles(void)
 		.little_floor_khz = 1228800,
 		.temp_thresh_mc = 95000,
 		.worker_uclamp_max = 420,
-		.crit_uclamp_min = 340,
+		.crit_uclamp_min = 280,
 		.prime_enable = true,
 	};
 
@@ -139,7 +139,7 @@ static void kfas_init_default_profiles(void)
 		.little_floor_khz = 1344000,
 		.temp_thresh_mc = 95000,
 		.worker_uclamp_max = 480,
-		.crit_uclamp_min = 400,
+		.crit_uclamp_min = 360,
 		.prime_enable = true,
 	};
 }
