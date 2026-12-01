@@ -1,6 +1,6 @@
 id=kfas_ctrl
-name=KFAS Controller
-version=v1.2.3
-versionCode=10203
+name=KFAS & Daily Scheduler
+version=v2.0.0
+versionCode=20000
 author=KuryxCherry
-description=Standalone game-only foreground watcher, libgui ELF offset resolver, and WebUI for built-in Kernel Frame-Aware Scheduler (KFAS).
+description=Unified SM8550 zero-mount daily PowerHAL/WALT scheduler and built-in KFAS game frame-aware controller with automatic game/daily handoff and WebUI.

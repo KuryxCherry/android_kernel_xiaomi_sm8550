@@ -11,23 +11,25 @@ done
 
 mkdir -p "$USER_DIR"
 [ -f "$USER_DIR/games.conf" ] || cp -af "$MODDIR/games.conf" "$USER_DIR/games.conf"
+rm -f /dev/.kfas_in_game 2>/dev/null || true
 
+# 2. Initialize KFAS probes & default daily_enable=0 when kernel supports KFAS
+if [ -d "$KFAS_DIR" ]; then
+    if ! sh "$MODDIR/kfas_resolve_probes.sh" >/dev/null 2>>"$ERRLOG"; then
+        echo "[$(date '+%m-%d %H:%M:%S')] kfas_resolve_probes.sh failed" >> "$ERRLOG"
+    fi
+    [ -w "$KFAS_DIR/daily_enable" ] && echo 0 > "$KFAS_DIR/daily_enable" 2>/dev/null
+fi
+
+# 3. Replay saved daily profile (zero-mount PowerHAL + WALT/cgroup/limits) & KFAS settings
+sh "$MODDIR/kfas_ctl.sh" apply-saved >/dev/null 2>>"$ERRLOG"
+
+# 4. Ensure single zero-poll event watcher instance (handles game <-> daily handoff)
 if [ ! -d "$KFAS_DIR" ]; then
-    echo "[$(date '+%m-%d %H:%M:%S')] KFAS sysfs (/sys/kernel/kfas) not present" >> "$ERRLOG"
+    echo "[$(date '+%m-%d %H:%M:%S')] KFAS sysfs (/sys/kernel/kfas) not present; daily profile applied" >> "$ERRLOG"
     exit 0
 fi
 
-# 2. Configure libgui.so uprobe offsets dynamically (log errors only)
-if ! sh "$MODDIR/kfas_resolve_probes.sh" >/dev/null 2>>"$ERRLOG"; then
-    echo "[$(date '+%m-%d %H:%M:%S')] kfas_resolve_probes.sh failed" >> "$ERRLOG"
-fi
-
-# 3. Keep KFAS strictly game-focused by default (zero interference with daily apps
-#    unless explicitly opted in via WebUI / tuning.conf)
-[ -w "$KFAS_DIR/daily_enable" ] && echo 0 > "$KFAS_DIR/daily_enable" 2>/dev/null
-sh "$MODDIR/kfas_ctl.sh" apply-saved >/dev/null 2>>"$ERRLOG"
-
-# 4. Ensure single watcher instance
 wpids=$(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}')
 for p in $wpids; do
     [ "$p" != "$$" ] && [ "$p" != "$PPID" ] || continue
@@ -40,4 +42,4 @@ sleep 0.2
 for p in $(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}'); do
     [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill -9 "$p" 2>/dev/null || true
 done
-nohup sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &
+setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &

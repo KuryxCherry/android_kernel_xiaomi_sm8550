@@ -1,7 +1,7 @@
 #!/system/bin/sh
-# Event-driven zero-poll foreground watcher for KFAS (Game Mode + Daily App Thread Assist).
+# Event-driven zero-poll foreground watcher for KFAS & Unified Daily Scheduler (v2.0.0).
 # Sleeps at 0% CPU inside logcat -b events until top activity or screen state changes.
-# Logs errors only to keep storage I/O at zero during normal operation.
+# Coordinates clean handoff between daily power caps and game-mode KFAS FreqQoS.
 
 MODDIR="${0%/*}"
 CFG="/sdcard/Android/kfas/games.conf"
@@ -9,6 +9,7 @@ KFAS_DIR="/sys/kernel/kfas"
 KFAS_TARGET="$KFAS_DIR/target"
 KFAS_DAILY_PID="$KFAS_DIR/daily_pid"
 KFAS_DAILY_EN="$KFAS_DIR/daily_enable"
+DAILY_TUNE="$MODDIR/daily_tune.sh"
 ERRLOG="/sdcard/Android/kfas/kfas_error.log"
 
 CUR_KIND=""
@@ -39,7 +40,7 @@ lookup_game_fps() {
     ' "$CFG"
 }
 
-# Strictly exclude banking, payment, wallet, and critical system packages from daily assist.
+# Strictly exclude banking, payment, wallet, and critical system packages from kernel daily assist.
 is_daily_excluded() {
     case "$1" in
         android|com.android.systemui|com.android.settings|com.android.phone|\
@@ -63,14 +64,19 @@ is_daily_excluded() {
 }
 
 detach_all() {
+    was_game=0
     if [ "$CUR_KIND" = "game" ] && [ "$CUR_PID" != "0" ]; then
         echo 0 > "$KFAS_TARGET" 2>/dev/null
+        was_game=1
     elif [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" != "0" ]; then
         [ -w "$KFAS_DAILY_PID" ] && echo 0 > "$KFAS_DAILY_PID" 2>/dev/null
     fi
     CUR_KIND=""
     CUR_PID="0"
     CUR_PKG=""
+    if [ "$was_game" = "1" ] && [ -r "$DAILY_TUNE" ]; then
+        sh "$DAILY_TUNE" game-exit >/dev/null 2>&1 || true
+    fi
 }
 
 wait_pid() {
@@ -98,11 +104,15 @@ attach_game() {
         return
     fi
 
+    # Release daily caps before handing control to KFAS game FreqQoS
+    [ -r "$DAILY_TUNE" ] && sh "$DAILY_TUNE" game-enter >/dev/null 2>&1 || true
+
     if echo "$pid $fps" > "$KFAS_TARGET" 2>/dev/null; then
         CUR_KIND="game"
         CUR_PKG="$pkg"
         CUR_PID="$pid"
     else
+        [ -r "$DAILY_TUNE" ] && sh "$DAILY_TUNE" game-exit >/dev/null 2>&1 || true
         log_err "watcher: attach failed pkg=$pkg pid=$pid fps=$fps"
     fi
 }
