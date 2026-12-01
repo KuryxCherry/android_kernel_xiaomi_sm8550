@@ -31,6 +31,15 @@
 
 ### 2026-12-01
 
+- **`ac16f6c768`** — `kfas: v1.3.3 fix 120Hz perf=1000 ceiling ratchet and false mid-frame rescues`
+  - **改动文件**：`drivers/kfas/kfas_internal.h`、`drivers/kfas/kfas_main.c`、`drivers/kfas/kfas_place.c`、`drivers/kfas/kfas_freq.c`
+  - **内容**：修复 120 FPS 实测中 `perf_level` 被单次 16ms VSync 跳拍顶死 `1000/1000` 且 `mid_frame_rescues` 在 12.5ms 反复误触导致中/超大核频率上限失效的问题：
+    - 将孤立单拍 VSync 跳拍判定放宽至 `crit_busy < exec_ceil_pct` 并校验 `win5_ns` 其余 4 帧无历史超时（`prev_misses == 0`），避免常规单拍 16ms 棘轮顶满 `1000`，同时连续或交替掉帧（如 `8/16/8/16ms`）仍立刻升频；缩短高档回落冷却并加快 `perf >= 650` 退坡；
+    - 高刷（`>=90 FPS`）帧中救帧定时器改为 `2*budget + 1.5ms`（120Hz 约 `18.2ms`），跨过单拍 VSync 跳拍并收紧 `kfas_frame_cpu_busy_locked()` 忙度门控；
+    - 修正 `opp_cap[]` 按 `[min_f..max_f]` 区间归一化以对齐 `kfas_pick_opp()` 避免越过能效拐点，且闲置超大核限频不再被 EM 向上跳档；
+    - 下调默认 `crit_uclamp_min`（`200/220/280/360`），在 WALT 放核生效时允许底频护栏下探至 `160`，由动态 `scaling_max_freq` 天花板主导稳态控频。
+  - **回退**：`git revert ac16f6c768`。
+
 - **`ad3756cf79`** — `arm64: configs: enable CONFIG_KFENCE_DEFERRABLE in sm8550_custom_GKI`
   - **改动文件**：`arch/arm64/configs/vendor/sm8550_custom_GKI.config`
   - **内容**：启用上游 `CONFIG_KFENCE_DEFERRABLE=y`（`lib/Kconfig.kfence`），将 KFENCE 500ms 采样定时器切换为可延迟模式，在保留活跃核内存抽检的同时避免周期性强制唤醒空闲 CPU；零 ABI/KMI 影响。
