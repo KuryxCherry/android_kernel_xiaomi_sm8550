@@ -10,7 +10,7 @@
 ## 一、当前生效定制特性速查
 
 - **目标机型**：Redmi K60 Pro (`socrates`) 为主力，同时通过共享配置片段 `vendor/sm8550_custom_GKI.config` 一视同仁支持 `fuxi` / `nuwa` / `vermeer`（四款机型原生 `*_GKI.config` 均保持 100% 纯净 LineageOS 上游，合并零冲突）
-- **内核基线**：`Linux 5.15.225`（LineageOS 24.0 + `android13-5.15-lts`）
+- **内核基线**：`Linux 5.15.226`（LineageOS 24.0 + `android13-5.15-lts`）
 - **工具链与安全特性**：AOSP Clang 22.0.2 (`r596125`) + `ThinLTO` + 完整保留 `CONFIG_CFI_CLANG` / `CONFIG_DEBUG_INFO_BTF`（无缝兼容 YukiSU / KernelSU LKM）
 - **CI 构建架构**：唯一规范构建入口 `.github/workflows/build_full_kernel.yml` + 独立脚本 `.github/scripts/{stage_modules.py,pack_anykernel.sh}` + 上游同步 `.github/workflows/sync_upstream.yml`
 - **打包方式**：三合一 AnyKernel3（按安全顺序同步刷入 `vendor_dlkm` EROFS + `boot` Image + `vendor_boot` ramdisk 模块，**不触碰 `init_boot`**，刷内核不掉 LKM Root）
@@ -18,9 +18,9 @@
 | 分类 | 已启用定制项 | 核心入口 / 配置 |
 | :--- | :--- | :--- |
 | **网络** | TCP **BBRv3** + 默认 **FQ** qdisc；TTL/HL 修改支持 | `vendor/sm8550_custom_GKI.config`（`CONFIG_TCP_CONG_BBR3=y`、`CONFIG_DEFAULT_TCP_CONG="bbr3"`、`CONFIG_DEFAULT_NET_SCH="fq"`、`CONFIG_IP_NF_TARGET_TTL=y`） |
-| **内存与 ZRAM** | **MGLRU** 默认启用且 `min_ttl_ms=1000`；移植上游 **Linux 6.6 LTS `zsmalloc`**（12 级 fullness 分组、可配置页链 `CONFIG_ZSMALLOC_CHAIN_SIZE=8`、简化锁模型与 `local_lock_t` 每核映射锁）；纯上游 **LZ4 v1.11.1**（已移除树外 `lz4armv8` NEON，原地解压自动路由 `safe_decode`，兼顾 ZRAM 高速与 EROFS 零报错）；默认 ZRAM 压缩 `lz4`；**ZRAM Writeback** 与内存追踪接口（默认不挂载 `backing_dev`，按需启用） | `CONFIG_LRU_GEN_ENABLED=y`、`mm/vmscan.c`、`mm/zsmalloc.c`、`CONFIG_ZSMALLOC_CHAIN_SIZE=8`、`lib/lz4/`、`CONFIG_ZRAM_DEF_COMP="lz4"`、`CONFIG_ZRAM_WRITEBACK=y`、`CONFIG_ZRAM_MEMORY_TRACKING=y` |
-| **省电与唤醒** | **RCU_LAZY** 默认启用；**省电工作队列**默认开启；唤醒/定时/PCI PME 省电微调；静默 AVC audit 与 Binder 调试日志 | `# CONFIG_RCU_LAZY_DEFAULT_OFF is not set`、`CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`、`security/lsm_audit.c`、`drivers/android/binder.c` |
-| **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
+| **内存与 ZRAM** | **MGLRU** 默认启用且 `min_ttl_ms=1000`（修复 `inc_max_seq()` 遗留双重 `inc_min_seq()` 调用）；移植上游 **Linux 6.6 LTS `zsmalloc`**（12 级 fullness 分组、可配置页链 `CONFIG_ZSMALLOC_CHAIN_SIZE=8`、简化锁模型与 `local_lock_t` 每核映射锁）；纯上游 **LZ4 v1.11.1**（已移除树外 `lz4armv8` NEON，原地解压自动路由 `safe_decode`，兼顾 ZRAM 高速与 EROFS 零报错）；默认 ZRAM 压缩 `lz4`；**ZRAM Writeback** 与内存追踪接口（默认不挂载 `backing_dev`，按需启用） | `CONFIG_LRU_GEN_ENABLED=y`、`mm/vmscan.c`、`mm/zsmalloc.c`、`CONFIG_ZSMALLOC_CHAIN_SIZE=8`、`lib/lz4/`、`CONFIG_ZRAM_DEF_COMP="lz4"`、`CONFIG_ZRAM_WRITEBACK=y`、`CONFIG_ZRAM_MEMORY_TRACKING=y` |
+| **省电与唤醒** | **RCU_LAZY** 默认启用；**`CONFIG_KFENCE_DEFERRABLE=y`** 避免每 500ms 强唤醒空闲核；**省电工作队列**默认开启；唤醒/定时/PCI PME 省电微调；静默 AVC audit 与 Binder 调试日志 | `# CONFIG_RCU_LAZY_DEFAULT_OFF is not set`、`CONFIG_KFENCE_DEFERRABLE=y`、`CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`、`security/lsm_audit.c`、`drivers/android/binder.c` |
+| **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；EROFS `z_erofs_pcluster_readmore()` 越界扫描修复；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/erofs/zdata.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
 | **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复、`uclamp` 频导回调）；扩展同步 Binder `WALT_BINDER_MVP` 低延迟继承覆盖 AOSP/LineageOS 关键 UI 渲染链路；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
 | **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
@@ -30,6 +30,23 @@
 ## 二、详细变更日志（按时间倒序）
 
 ### 2026-12-01
+
+- **`ad3756cf79`** — `arm64: configs: enable CONFIG_KFENCE_DEFERRABLE in sm8550_custom_GKI`
+  - **改动文件**：`arch/arm64/configs/vendor/sm8550_custom_GKI.config`
+  - **内容**：启用上游 `CONFIG_KFENCE_DEFERRABLE=y`（`lib/Kconfig.kfence`），将 KFENCE 500ms 采样定时器切换为可延迟模式，在保留活跃核内存抽检的同时避免周期性强制唤醒空闲 CPU；零 ABI/KMI 影响。
+  - **回退**：`git revert ad3756cf79`。
+
+- **`3d4e608b7d`** — `erofs: avoid useless loops in z_erofs_pcluster_readmore() when reading beyond EOF`
+  - **改动文件**：`fs/erofs/zdata.c`
+  - **上游来源**：Linux 主线提交 `936aa701d82d397c2d1afcd18ce2c739471d978d`（原作者：Chunhai Guo `<guochunhai@vivo.com>`，Reviewed-by：Gao Xiang、Yue Hu、Chao Yu）
+  - **内容**：在 `z_erofs_pcluster_readmore()` 的逆向预读循环增加 `cur < i_size_read(inode)` 上界约束，避免偏移越过文件尾时对无效页索引空转。
+  - **回退**：`git revert 3d4e608b7d`。
+
+- **`37dcd39ea7`** — `mm/mglru: remove stale while-loop in inc_max_seq()`
+  - **改动文件**：`mm/vmscan.c`
+  - **上游来源**：对应 Android Common Kernel 提交 `12fb1c3ef509`（`mm: multi-gen LRU: fix a race in inc_max_seq()`）的完整逻辑清理
+  - **内容**：移除 `inc_max_seq()` 中遗留在 `if (inc_min_seq()) continue; ... goto restart;` 上方的旧 `while (!inc_min_seq())` 循环，避免单次推进成功后重复调用 `inc_min_seq()`。
+  - **回退**：`git revert 37dcd39ea7`。
 
 - **`6bec1bc341`** — `sched/walt: filter background-priority threads from cgroup uclamp/boost inflation`（**可随时热关/单撤**）
   - **改动文件**：`kernel/sched/walt/walt.h`、`kernel/sched/walt/walt.c`、`kernel/sched/walt/walt_cfs.c`、`kernel/sched/walt/walt_lb.c`、`kernel/sched/walt/sysctl.c`
