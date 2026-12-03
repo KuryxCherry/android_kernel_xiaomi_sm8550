@@ -493,6 +493,17 @@ int sched_pelt_multiplier(struct ctl_table *table, int write, void *buffer,
 	if (!write)
 		goto done;
 
+#if IS_ENABLED(CONFIG_SCHED_WALT)
+	/*
+	 * Ignore boot-cmdline sysctl.kernel.sched_pelt_multiplier!=1 when WALT
+	 * is enabled; keep 1x PELT default while preserving runtime tuning.
+	 */
+	if ((current->flags & PF_KTHREAD) && sysctl_sched_pelt_multiplier != 1) {
+		sysctl_sched_pelt_multiplier = old;
+		goto done;
+	}
+#endif
+
 	trace_android_vh_sched_pelt_multiplier(old, sysctl_sched_pelt_multiplier, &ret);
 	if (ret)
 		goto undo;
