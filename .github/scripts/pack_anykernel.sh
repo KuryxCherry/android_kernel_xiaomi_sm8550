@@ -317,6 +317,13 @@ BASE_TAG="sm8550-${DEVICE}-${LTO_MODE}${KSU_TAG}-${BUILD_DATE}-${SHORT_SHA}"
 AK3_ZIP="AnyKernel3-full-${BASE_TAG}.zip"
 zip -r9 "${DIST_DIR}/${AK3_ZIP}" ./* -x "*.zip"
 
+KFAS_MOD_DIR="${WS}/kernel/xiaomi/sm8550/kfas_module"
+if [ -f "${KFAS_MOD_DIR}/module.prop" ]; then
+  KFAS_MOD_VER=$(grep '^version=' "${KFAS_MOD_DIR}/module.prop" | cut -d= -f2 | tr -d '\r')
+  KFAS_MOD_ZIP="kfas_ctrl-${KFAS_MOD_VER:-latest}.zip"
+  (cd "${KFAS_MOD_DIR}" && zip -r9 "${DIST_DIR}/${KFAS_MOD_ZIP}" ./* -x "*.zip")
+fi
+
 if [ "${EXPORT_RAW}" = "true" ]; then
   cp "${STAGE_IMG_DIR}/Image" "${DIST_DIR}/Image"
   cp "${STAGE_IMG_DIR}/vendor_dlkm.img" "${DIST_DIR}/vendor_dlkm.img"
