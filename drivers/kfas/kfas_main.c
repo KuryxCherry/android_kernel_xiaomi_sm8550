@@ -9,6 +9,7 @@
 #include <linux/pid.h>
 #include <linux/pid_namespace.h>
 #include <linux/rcupdate.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/string.h>
@@ -293,16 +294,11 @@ static void kfas_tp_process_exit(void *data, struct task_struct *p)
 int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 {
 	struct task_struct *leader;
+	u32 n_fps;
 	int ret;
 
 	if (!g_kfas.enabled)
 		return -EPERM;
-
-	/* Always yield daily app assist cleanly before starting a game session */
-	kfas_daily_stop_locked();
-
-	if (g_kfas.session_active)
-		kfas_session_stop_locked();
 
 	rcu_read_lock();
 	leader = pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID);
@@ -315,6 +311,49 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 	if (!leader)
 		return -ESRCH;
 
+	n_fps = min_t(u32, nr_fps, KFAS_MAX_TARGET_FPS);
+
+	/*
+	 * Idempotent fast path: if the exact same live process (verified by
+	 * both tgid and mm_struct) is already attached, avoid tearing down and
+	 * re-registering uprobes or resetting FEAS history on redundant attach
+	 * events; update candidate FPS list in place if it changed.
+	 */
+	if (g_kfas.session_active && g_kfas.target_mm &&
+	    READ_ONCE(g_kfas.target_pid) == leader->tgid) {
+		struct mm_struct *mm = get_task_mm(leader);
+		bool same_mm = (mm && mm == g_kfas.target_mm);
+
+		if (mm)
+			mmput(mm);
+		if (same_mm) {
+			mutex_lock(&g_kfas.ctrl_mutex);
+			if (g_kfas.nr_cand_fps != n_fps ||
+			    memcmp(g_kfas.cand_fps, fps_list,
+				   n_fps * sizeof(u32))) {
+				g_kfas.nr_cand_fps = n_fps;
+				memcpy(g_kfas.cand_fps, fps_list,
+				       n_fps * sizeof(u32));
+				WRITE_ONCE(g_kfas.locked_fps,
+					   n_fps > 0 ?
+					   g_kfas.cand_fps[n_fps - 1] : 60);
+				g_kfas.fps_ring_idx = 0;
+				g_kfas.fps_ring_cnt = 0;
+				g_kfas.fps_eval_cnt = 0;
+				g_kfas.fps_down_streak = 0;
+			}
+			mutex_unlock(&g_kfas.ctrl_mutex);
+			put_task_struct(leader);
+			return 0;
+		}
+	}
+
+	/* Always yield daily app assist cleanly before starting a game session */
+	kfas_daily_stop_locked();
+
+	if (g_kfas.session_active)
+		kfas_session_stop_locked();
+
 	mutex_lock(&g_kfas.ctrl_mutex);
 	ret = kfas_freq_ensure_init_locked();
 	if (ret) {
@@ -323,7 +362,7 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 		return ret;
 	}
 
-	g_kfas.nr_cand_fps = min_t(u32, nr_fps, KFAS_MAX_TARGET_FPS);
+	g_kfas.nr_cand_fps = n_fps;
 	memcpy(g_kfas.cand_fps, fps_list, g_kfas.nr_cand_fps * sizeof(u32));
 	atomic_set(&g_kfas.exiting_pid, 0);
 	kfas_freq_reset_session_locked();

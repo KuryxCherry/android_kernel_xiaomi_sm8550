@@ -5,13 +5,13 @@
  * Provides event-driven, zero-polling thread assist for non-game foreground
  * Android apps without touching FreqQoS, uprobes, core_ctl, or cpusets:
  *   - Tier 0 (UI Critical): Main UI thread, RenderThread, Flutter/WebView UI
- *     -> in powersave/balance: WALT MVP priority + sync Binder low-latency
- *        inheritance only (tgt_cpu=-1, uclamp_min=0), avoiding idle big-core
- *        wakeups and A510 uclamp frequency traps during static viewing/video.
+ *     -> in powersave/balance: passive tracking only (tgt_cpu=-1, mvp=false,
+ *        uclamp_min=0), avoiding extra sync Binder MVP preemption, idle
+ *        big-core wakeups, and A510 uclamp frequency traps during daily use.
  *     -> in performance/fast: routes onto Cortex-A715 gold cores via WALT
  *        PIPELINE_FASTPATH + MVP with mode-scaled uclamp_min.
- *   - Tier 2 (Background/Trash): Known telemetry/log/ad-SDK threads and
- *     Android background-priority workers (nice >= 8) with low demand
+ *   - Tier 2 (Background/Trash): Known telemetry/log/ad-SDK threads (plus
+ *     nice >= 10 workers in powersave mode) with low demand
  *     -> softly contained to little cores via uclamp_max (with RESET_ON_FORK)
  *        while protecting Binder, Audio, MediaCodec, Camera, and ART GC.
  *
@@ -163,6 +163,7 @@ static bool kfas_daily_better_cand(const struct kfas_daily_scan_entry *cand,
 
 static bool kfas_daily_needs_verify_rescan_locked(void)
 {
+	const struct kfas_walt_ops *ops = smp_load_acquire(&g_kfas.walt_ops);
 	bool has_rt = false;
 	u32 i;
 
@@ -170,17 +171,28 @@ static bool kfas_daily_needs_verify_rescan_locked(void)
 		const struct kfas_managed_tid *m = &g_kfas.daily_managed[i];
 		struct task_struct *t;
 		bool alive = false;
-
-		if (m->tier != 0)
-			continue;
+		u32 demand = 0;
 
 		if (m->pid_ref) {
 			rcu_read_lock();
 			t = pid_task(m->pid_ref, PIDTYPE_PID);
-			if (t && READ_ONCE(t->__state) != TASK_DEAD)
+			if (t && READ_ONCE(t->__state) != TASK_DEAD) {
 				alive = true;
+				if (m->tier == 2 && m->uclamp_applied &&
+				    ops && ops->get_task_demand_scaled)
+					demand = ops->get_task_demand_scaled(t);
+			}
 			rcu_read_unlock();
 		}
+
+		if (m->tier == 2) {
+			if (alive && demand >= 240)
+				return true;
+			continue;
+		}
+		if (m->tier != 0)
+			continue;
+
 		if (!alive)
 			return true;
 		if (kfas_has_prefix(m->comm, "RenderThread"))
@@ -200,7 +212,7 @@ static void kfas_daily_pass_locked(void)
 	int best_rt = -1, main_idx = -1;
 	cpumask_t used_cpus;
 	int boost_none;
-	bool pin_ui_cores;
+	bool pin_ui_cores, ui_mvp;
 
 	if (!g_kfas.daily_active || !tgid || g_kfas.session_active ||
 	    !READ_ONCE(g_kfas.daily_enable) || !g_daily_scan || !g_daily_next)
@@ -214,12 +226,13 @@ static void kfas_daily_pass_locked(void)
 
 	/*
 	 * In powersave/balance, avoid pinning idle/light UI threads onto
-	 * multiple sleeping A715/A710 cores or applying a static uclamp_min
-	 * floor (which hurts gold-c4 residency and traps light tasks on A510
-	 * at high voltage). Keep WALT MVP + sync Binder inheritance only, and
-	 * reserve explicit big-core pinning for performance/fast modes.
+	 * sleeping A715/A710 cores, applying a static uclamp_min floor, or
+	 * marking WALT_LOW_LATENCY_KFAS (which amplifies sync Binder MVP
+	 * preemption during routine scrolling/media). Reserve explicit
+	 * A715 routing + WALT MVP for performance/fast modes.
 	 */
 	pin_ui_cores = (g_kfas.mode >= KFAS_MODE_PERFORMANCE);
+	ui_mvp = (g_kfas.mode >= KFAS_MODE_PERFORMANCE);
 	ui_umin = (g_kfas.mode == KFAS_MODE_PERFORMANCE) ? 200 :
 		  (g_kfas.mode == KFAS_MODE_FAST) ? 260 : 0;
 	/* Keep below SM8550 little-cluster downmigrate ceiling (~238) */
@@ -250,8 +263,9 @@ static void kfas_daily_pass_locked(void)
 			e->ui_prio = kfas_daily_ui_prio(e->tid, tgid, e->comm);
 			e->is_protected = kfas_daily_is_protected(e->comm);
 			e->is_trash = (e->ui_prio == 0 && !e->is_protected) &&
-				      (e->nice_val >= 8 ||
-				       kfas_daily_is_trash(e->comm));
+				      (kfas_daily_is_trash(e->comm) ||
+				       (g_kfas.mode == KFAS_MODE_POWERSAVE &&
+					e->nice_val >= 10));
 		}
 	}
 	rcu_read_unlock();
@@ -354,8 +368,9 @@ static void kfas_daily_pass_locked(void)
 				 prev->uclamp_applied) ?
 				prev->orig_reset_on_fork :
 				!!task->sched_reset_on_fork;
-			if (ops && ops->set_task_placement &&
-			    ops->set_task_placement(task, tgt_cpu, true,
+			if ((tgt_cpu >= 0 || ui_mvp) &&
+			    ops && ops->set_task_placement &&
+			    ops->set_task_placement(task, tgt_cpu, ui_mvp,
 						    boost_none, 0) == 0)
 				m->walt_pinned = true;
 			if (ui_umin > 0) {

@@ -26,7 +26,12 @@ static inline bool kfas_is_gpu_devfreq(struct devfreq *df)
 	if (!name)
 		return false;
 
-	return strstr(name, "kgsl-3d0") || strstr(name, "gpu");
+	if (strstr(name, "kgsl-3d0"))
+		return true;
+	if (strstr(name, "bw") || strstr(name, "bus"))
+		return false;
+
+	return strstr(name, "gpu") != NULL;
 }
 
 static void kfas_record_gpu_locked_update(struct devfreq *df,
@@ -47,7 +52,7 @@ static void kfas_record_gpu_locked_update(struct devfreq *df,
 	raw_spin_lock_irqsave(&g_kfas.gpu_lock, flags);
 	if (!g_gpu_df) {
 		get_device(&df->dev);
-		g_gpu_df = df;
+		WRITE_ONCE(g_gpu_df, df);
 	}
 	g_kfas.gpu.busy_pct = busy_pct;
 	g_kfas.gpu.freq_mhz = (u32)(freq_hz / 1000000UL);
@@ -60,10 +65,19 @@ static void kfas_record_gpu_locked_update(struct devfreq *df,
 
 static void kfas_tp_devfreq_monitor(void *data, struct devfreq *df)
 {
-	if (!kfas_is_gpu_devfreq(df))
+	struct devfreq *gpu_df = READ_ONCE(g_gpu_df);
+
+	/*
+	 * Once g_gpu_df is lazily bound on the first GPU devfreq event, filter
+	 * by direct pointer equality and skip non-session updates with zero
+	 * dev_name()/strstr() overhead.
+	 */
+	if (likely(gpu_df)) {
+		if (df != gpu_df || !READ_ONCE(g_kfas.session_active))
+			return;
+	} else if (!kfas_is_gpu_devfreq(df)) {
 		return;
-	if (!READ_ONCE(g_kfas.session_active) && READ_ONCE(g_gpu_df))
-		return;
+	}
 
 	kfas_record_gpu_locked_update(df, READ_ONCE(df->previous_freq));
 }
@@ -71,10 +85,14 @@ static void kfas_tp_devfreq_monitor(void *data, struct devfreq *df)
 static void kfas_tp_devfreq_freq(void *data, struct devfreq *df,
 				 unsigned long freq, unsigned long prev_freq)
 {
-	if (!kfas_is_gpu_devfreq(df))
+	struct devfreq *gpu_df = READ_ONCE(g_gpu_df);
+
+	if (likely(gpu_df)) {
+		if (df != gpu_df || !READ_ONCE(g_kfas.session_active))
+			return;
+	} else if (!kfas_is_gpu_devfreq(df)) {
 		return;
-	if (!READ_ONCE(g_kfas.session_active) && READ_ONCE(g_gpu_df))
-		return;
+	}
 
 	kfas_record_gpu_locked_update(df, freq);
 }
@@ -105,7 +123,7 @@ void kfas_gpu_exit(void)
 
 	raw_spin_lock_irqsave(&g_kfas.gpu_lock, flags);
 	df = g_gpu_df;
-	g_gpu_df = NULL;
+	WRITE_ONCE(g_gpu_df, NULL);
 	raw_spin_unlock_irqrestore(&g_kfas.gpu_lock, flags);
 	if (df)
 		put_device(&df->dev);
