@@ -12,4 +12,4 @@
 - **`kfas_ctl.sh` & `webroot/`**：KernelSU Manager 原生三栏极简 WebUI 控制面板（`状态` · `游戏` · `设置`），支持实时帧率/瓶颈/三簇能效拐点/L3 & DDR DCVS/线程落核表观测、游戏名单管理、分档热调持久化及内核 `/proc/sys/walt/sched_bg_prio_filter` 阈值调节。
 
 ## 打包与刷入
-直接将本目录内全部文件打包为 zip（根目录包含 `module.prop`），在 KernelSU Manager 中安装并重启即可生效。
+可直接使用本目录下随版本同步更新的 `kfas_ctrl-v1.3.4.zip` 在 KernelSU Manager 中安装并重启生效；若自行重新打包，请将本目录内除 `*.zip` 外的全部文件打包为 zip（根目录包含 `module.prop`）。
