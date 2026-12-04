@@ -1,5 +1,6 @@
 #!/system/bin/sh
-ui_print "- Installing KFAS Controller v1.2.3 (Standalone Game-Only Controller + WebUI)"
+MODVER=$(grep '^version=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2)
+ui_print "- Installing KFAS Controller ${MODVER:-v1.3.4} (Standalone Game-Only Controller + WebUI)"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755

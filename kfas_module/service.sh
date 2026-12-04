@@ -22,10 +22,11 @@ if ! sh "$MODDIR/kfas_resolve_probes.sh" >/dev/null 2>>"$ERRLOG"; then
     echo "[$(date '+%m-%d %H:%M:%S')] kfas_resolve_probes.sh failed" >> "$ERRLOG"
 fi
 
-# 3. Keep KFAS strictly game-focused by default (zero interference with daily apps
-#    unless explicitly opted in via WebUI / tuning.conf)
-[ -w "$KFAS_DIR/daily_enable" ] && echo 0 > "$KFAS_DIR/daily_enable" 2>/dev/null
+# 3. Replay saved game tuning first, then strictly enforce daily_enable=0 on
+#    every boot so non-game daily apps stay 100% on native WALT unless opted in
+#    for the current boot session.
 sh "$MODDIR/kfas_ctl.sh" apply-saved >/dev/null 2>>"$ERRLOG"
+[ -w "$KFAS_DIR/daily_enable" ] && echo 0 > "$KFAS_DIR/daily_enable" 2>/dev/null
 
 # 4. Ensure single watcher instance detached in its own session
 wpids=$(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}')
@@ -40,4 +41,5 @@ sleep 0.2
 for p in $(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}'); do
     [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill -9 "$p" 2>/dev/null || true
 done
+rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* 2>/dev/null || true
 setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &

@@ -99,7 +99,17 @@ set)
     key="$1"
     val="$2"
     case "$key" in
-        enable|mode|placement_enable|contain_workers|unpause_big|daily_enable|dcvs_enable|vip_comms)
+        daily_enable)
+            if [ -w "$KFAS_DIR/daily_enable" ]; then
+                printf '%s\n' "$val" > "$KFAS_DIR/daily_enable" || exit 1
+            fi
+            if [ -f "$TUNING_CONF" ]; then
+                tmp="$TUNING_CONF.tmp"
+                awk '$1 != "daily_enable" { print }' "$TUNING_CONF" > "$tmp" &&
+                    mv -f "$tmp" "$TUNING_CONF"
+            fi
+            ;;
+        enable|mode|placement_enable|contain_workers|unpause_big|dcvs_enable|vip_comms)
             if [ -w "$KFAS_DIR/$key" ]; then
                 printf '%s\n' "$val" > "$KFAS_DIR/$key" || exit 1
             fi
@@ -208,6 +218,7 @@ restart-watcher)
     for p in $(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}'); do
         [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill -9 "$p" 2>/dev/null || true
     done
+    rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* 2>/dev/null || true
     if [ -d "$KFAS_DIR" ]; then
         setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &
         echo "restarted"
@@ -225,7 +236,7 @@ apply-saved)
             bg_prio_filter)
                 [ -w "$BG_FILTER_NODE" ] && printf '%s\n' "$v" > "$BG_FILTER_NODE" 2>/dev/null
                 ;;
-            enable|mode|placement_enable|contain_workers|unpause_big|daily_enable|dcvs_enable|vip_comms)
+            enable|mode|placement_enable|contain_workers|unpause_big|dcvs_enable|vip_comms)
                 [ -w "$KFAS_DIR/$k" ] && printf '%s\n' "$v" > "$KFAS_DIR/$k" 2>/dev/null
                 ;;
             tune:*)

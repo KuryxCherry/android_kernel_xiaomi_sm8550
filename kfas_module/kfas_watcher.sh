@@ -14,6 +14,16 @@ ERRLOG="/sdcard/Android/kfas/kfas_error.log"
 CUR_KIND=""
 CUR_PKG=""
 CUR_PID="0"
+LAST_PKG=""
+FIFO=""
+LPID=""
+
+cleanup_watcher() {
+    [ -n "$LPID" ] && kill "$LPID" 2>/dev/null
+    [ -n "$FIFO" ] && rm -f "$FIFO" 2>/dev/null
+    exit 0
+}
+trap cleanup_watcher INT TERM HUP EXIT
 
 log_err() {
     [ -d /sdcard/Android/kfas ] && echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$ERRLOG" 2>/dev/null
@@ -143,39 +153,92 @@ handle_pkg() {
     fi
 }
 
+query_focused_pkg() {
+    pkg=$(dumpsys window displays 2>/dev/null | awk '
+        /mCurrentFocus=Window\{/ {
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^[a-zA-Z0-9._-]+\//) {
+                    sub(/\/.*/, "", $i)
+                    print $i
+                    exit
+                }
+            }
+        }')
+    if [ -z "$pkg" ]; then
+        pkg=$(dumpsys activity activities 2>/dev/null | awk '
+            /mResumedActivity|topResumedActivity/ {
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^[a-zA-Z0-9._-]+\//) {
+                        sub(/\/.*/, "", $i)
+                        print $i
+                        exit
+                    }
+                }
+            }')
+    fi
+    printf '%s\n' "$pkg"
+}
+
+make_event_fifo() {
+    for d in /dev /data/local/tmp; do
+        f="$d/.kfas_ev_$$"
+        rm -f "$f" 2>/dev/null
+        if mkfifo -m 600 "$f" 2>/dev/null; then
+            FIFO="$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
 while true; do
     [ -d "$KFAS_DIR" ] || { sleep 5; continue; }
+
+    if ! make_event_fifo; then
+        sleep 5
+        continue
+    fi
 
     logcat -b events -v brief -T 1 -s \
         wm_set_resumed_activity:I \
         wm_resumed_activity:I \
-        screen_toggled:I 2>/dev/null | while IFS= read -r line; do
+        screen_toggled:I > "$FIFO" 2>/dev/null &
+    LPID=$!
+
+    while IFS= read -r line; do
         case "$line" in
             *screen_toggled*:*0*)
                 detach_all
                 ;;
             *screen_toggled*:*1*)
                 if [ "$CUR_PID" = "0" ]; then
-                    pkg=$(dumpsys activity activities 2>/dev/null | awk '
-                        /mResumedActivity|topResumedActivity/ {
-                            for (i = 1; i <= NF; i++) {
-                                if ($i ~ /^[a-zA-Z0-9._-]+\//) {
-                                    sub(/\/.*/, "", $i)
-                                    print $i
-                                    exit
-                                }
-                            }
-                        }')
+                    if [ -n "$LAST_PKG" ]; then
+                        pkg="$LAST_PKG"
+                    else
+                        pkg=$(query_focused_pkg)
+                        [ -n "$pkg" ] && LAST_PKG="$pkg"
+                    fi
                     [ -n "$pkg" ] && handle_pkg "$pkg"
                 fi
                 ;;
             *wm_set_resumed_activity*:*|*wm_resumed_activity*:*)
                 # Format: I/wm_set_resumed_activity( 2007): [0,com.pkg/.Activity,...]
                 pkg=$(printf '%s\n' "$line" | sed -n 's/.*\[[0-9]*,\([^\/,]*\)\/.*/\1/p')
-                [ -n "$pkg" ] && handle_pkg "$pkg"
+                if [ -n "$pkg" ]; then
+                    LAST_PKG="$pkg"
+                    handle_pkg "$pkg"
+                fi
                 ;;
         esac
-    done
+    done < "$FIFO"
+
+    if [ -n "$LPID" ]; then
+        kill "$LPID" 2>/dev/null || true
+        wait "$LPID" 2>/dev/null || true
+        LPID=""
+    fi
+    rm -f "$FIFO" 2>/dev/null || true
+    FIFO=""
 
     sleep 2
 done
