@@ -574,14 +574,15 @@ static inline bool kfas_is_contained_task(struct task_struct *p)
  * i.e. nice >= 10) without an explicit per-task uclamp_min request so
  * cgroup-wide top-app boost hints (uclamp.min / latency_sensitive / RTG
  * skip_min / sched_boost) do not pull low-priority workers onto gold/prime
- * cores. Uses dynamic p->prio so PI/Binder priority inheritance automatically
- * restores normal boost behavior.
+ * cores. Uses READ_ONCE(p->prio) (tolerating benign transient races on the
+ * unqueued uclamp_eff_value() path) so PI/Binder priority inheritance
+ * automatically restores normal boost behavior.
  */
 static inline bool walt_is_bg_prio_task(struct task_struct *p)
 {
 	unsigned int thresh = READ_ONCE(sysctl_sched_bg_prio_filter);
 
-	if (unlikely(!thresh) || likely(p->prio < (int)thresh) ||
+	if (unlikely(!thresh) || likely(READ_ONCE(p->prio) < (int)thresh) ||
 	    unlikely(is_idle_task(p)))
 		return false;
 
@@ -896,7 +897,11 @@ static inline bool task_fits_max(struct task_struct *p, int cpu)
 			return false;
 		if ((!task_in_related_thread_group(p) && p->prio >= 124) ||
 		    walt_is_bg_prio_task(p))
-			/* a low prio task fits on gold */
+			/*
+			 * Non-RTG low-prio tasks (nice >= 4) and filtered
+			 * in-RTG background workers fit on gold without
+			 * spilling onto prime.
+			 */
 			return true;
 	}
 

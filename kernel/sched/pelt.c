@@ -495,10 +495,15 @@ int sched_pelt_multiplier(struct ctl_table *table, int write, void *buffer,
 
 #if IS_ENABLED(CONFIG_SCHED_WALT)
 	/*
-	 * Ignore boot-cmdline sysctl.kernel.sched_pelt_multiplier!=1 when WALT
-	 * is enabled; keep 1x PELT default while preserving runtime tuning.
+	 * Ignore boot-cmdline sysctl.kernel.sched_pelt_multiplier!=1 injected
+	 * by kernel_init (PID 1 while PF_KTHREAD is still set in do_sysctl_args
+	 * prior to exec'ing /init) when WALT is enabled, keeping 1x PELT
+	 * default while leaving all userspace and non-init paths untouched.
 	 */
-	if ((current->flags & PF_KTHREAD) && sysctl_sched_pelt_multiplier != 1) {
+	if ((current->flags & PF_KTHREAD) && is_global_init(current) &&
+	    sysctl_sched_pelt_multiplier != 1) {
+		pr_info_once("sched/pelt: ignoring boot cmdline sched_pelt_multiplier=%u under WALT\n",
+			     sysctl_sched_pelt_multiplier);
 		sysctl_sched_pelt_multiplier = old;
 		goto done;
 	}

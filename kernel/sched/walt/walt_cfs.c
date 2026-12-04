@@ -84,7 +84,10 @@ static inline bool task_demand_fits(struct task_struct *p, int cpu)
 	if (((!task_in_related_thread_group(p) && p->prio >= 124) ||
 	     walt_is_bg_prio_task(p)) &&
 			!is_min_cluster_cpu(cpu) && !is_max_cluster_cpu(cpu)) {
-		/* a low prio task fits on gold */
+		/*
+		 * Non-RTG low-prio tasks (nice >= 4) and filtered in-RTG
+		 * background workers fit on gold without spilling onto prime.
+		 */
 		return true;
 	}
 	return task_fits_capacity(p, capacity, cpu);
