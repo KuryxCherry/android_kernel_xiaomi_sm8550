@@ -21,13 +21,54 @@
 | **内存与 ZRAM** | **MGLRU** 默认启用且 `min_ttl_ms=1000`（修复 `inc_max_seq()` 遗留双重 `inc_min_seq()` 调用）；移植上游 **Linux 6.6 LTS `zsmalloc`**（12 级 fullness 分组、可配置页链 `CONFIG_ZSMALLOC_CHAIN_SIZE=8`、简化锁模型与 `local_lock_t` 每核映射锁）；纯上游 **LZ4 v1.11.1**（已移除树外 `lz4armv8` NEON，原地解压自动路由 `safe_decode`，兼顾 ZRAM 高速与 EROFS 零报错）；默认 ZRAM 压缩 `lz4`；**ZRAM Writeback** 与内存追踪接口（默认不挂载 `backing_dev`，按需启用） | `CONFIG_LRU_GEN_ENABLED=y`、`mm/vmscan.c`、`mm/zsmalloc.c`、`CONFIG_ZSMALLOC_CHAIN_SIZE=8`、`lib/lz4/`、`CONFIG_ZRAM_DEF_COMP="lz4"`、`CONFIG_ZRAM_WRITEBACK=y`、`CONFIG_ZRAM_MEMORY_TRACKING=y` |
 | **省电与唤醒** | **RCU_LAZY** 默认启用；**`CONFIG_KFENCE_DEFERRABLE=y`** 避免每 500ms 强唤醒空闲核；**省电工作队列**默认开启；唤醒/定时/PCI PME 省电微调；静默 AVC audit 与 Binder 调试日志 | `# CONFIG_RCU_LAZY_DEFAULT_OFF is not set`、`CONFIG_KFENCE_DEFERRABLE=y`、`CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`、`security/lsm_audit.c`、`drivers/android/binder.c` |
 | **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；EROFS `z_erofs_pcluster_readmore()` 越界扫描修复；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/erofs/zdata.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
-| **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复、`uclamp` 频导回调）；扩展同步 Binder `WALT_BINDER_MVP` 低延迟继承覆盖 AOSP/LineageOS 关键 UI 渲染链路；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
+| **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复）；下调小核 `DEFAULT_SILVER_RTG_BOOST_FREQ` 至 `787.2 MHz`、默认开启 `sched_conservative_pl=1` 并在 WALT 下锁定开机命令行 PELT 为 `1x`；保留原生同步 Binder `RTG<->RT` / `KFAS` MVP 继承并补齐空闲归还清理；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair,pelt}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
+| **游戏控帧（KFAS）** | 内置 **KFAS v1.3.4**（Kernel Frame-Aware Scheduler）：默认仅对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS` 能效拐点、线程分层放核与高通 L3/DDR 总线 DCVS；`daily_enable` 默认关闭且开机不跨重启持久化，确保日常非游戏应用 100% 保持原生 WALT | `drivers/kfas/`、`kfas_module/`、`CONFIG_KFAS=y` |
 | **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
 
 ---
 
 ## 二、详细变更日志（按时间倒序）
+
+### 2026-12-05
+
+- **`b3a17c049d`** — `kfas_module: v1.3.4 FIFO main-shell watcher, non-persistent daily_enable, and version sync`
+  - **改动文件**：`kfas_module/module.prop`、`kfas_module/customize.sh`、`kfas_module/service.sh`、`kfas_module/kfas_ctl.sh`、`kfas_module/kfas_watcher.sh`
+  - **内容**：
+    - `kfas_watcher.sh`：将 `logcat | while` 管道子 shell 改为 `tmpfs` 命名管道（`/dev/.kfas_ev_$$`）重定向，使 `CUR_KIND`、`CUR_PKG`、`CUR_PID` 与 `LAST_PKG` 常驻主 shell 并在 `logcat` 重连时完整保留会话状态；亮屏事件优先复用主 shell 缓存的 `LAST_PKG`，消除每次亮屏执行重型 `dumpsys activity activities` 的开销；补齐信号退出清理钩子；
+    - `service.sh` & `kfas_ctl.sh`：修正开机执行顺序（先回放 `apply-saved` 再强制写 `daily_enable=0`），并从 `tuning.conf` 持久化白名单移除 `daily_enable`，保证重启后非游戏日常应用严格维持 100% 原生 WALT；
+    - `module.prop` & `customize.sh`：同步模块版本至 `v1.3.4`（`10304`），安装脚本改为动态读取 `module.prop`。
+  - **回退**：`git revert b3a17c049d`。
+
+- **`0b2cc7d26f`** — `sched: refine walt_is_bg_prio_task READ_ONCE and init-only PELT cmdline guard`
+  - **改动文件**：`kernel/sched/walt/walt.h`、`kernel/sched/walt/walt_cfs.c`、`kernel/sched/pelt.c`
+  - **内容**：`walt_is_bg_prio_task()` 改用 `READ_ONCE(p->prio)` 消除无锁 `uclamp_eff_value()` 路径的数据竞争风险，并补全 `walt.h` / `walt_cfs.c` 中核容量适配注释；将 `kernel/sched/pelt.c` 的 WALT `sched_pelt_multiplier!=1` 拦截条件由宽泛的 `PF_KTHREAD` 收窄为 `(current->flags & PF_KTHREAD) && is_global_init(current)`（仅精确拦截 PID 1 `kernel_init` 在 `execve("/init")` 前执行的 `do_sysctl_args()` 启动命令行注入）并补充 `pr_info_once` 日志。
+  - **回退**：`git revert 0b2cc7d26f`。
+
+- **`914f45477c`** — `kfas: v1.3.4 idempotent session attach, devfreq pointer fastpath, and daily refinements`
+  - **改动文件**：`drivers/kfas/kfas_internal.h`、`drivers/kfas/kfas_main.c`、`drivers/kfas/kfas_gpu.c`、`drivers/kfas/kfas_daily.c`
+  - **内容**：
+    - `kfas_main.c`：在 `kfas_session_start_locked()` 增加同进程幂等重入快路径（同时校验 `target_pid == leader->tgid` 与 `get_task_mm(leader) == target_mm`），重复挂载同一存活游戏进程时仅按需原位更新候选帧率列表，避免拆卸重挂 `uprobe` 或清空 FEAS 历史窗口；
+    - `kfas_gpu.c`：在 `devfreq` tracepoint 入口增加 `READ_ONCE(g_gpu_df)` 指针直比快路径，首次懒绑定 GPU `devfreq` 后对非 GPU 设备及非活跃游戏会话实现零 `dev_name()`/`strstr()` 开销早退，并在 `"gpu"` 兜底匹配前排除 `"bw"`/`"bus"` 总线设备；
+    - `kfas_daily.c`：当手动开启 `daily_enable=1` 时，`powersave`/`balance` 档位下 Tier 0 保持被动追踪（`mvp=false`）以避免放大日常滑动/视频时的同步 Binder MVP 抢占，将 Tier 2 杂项限幅收紧为显式 SDK/埋点线程名（仅 `powersave` 档额外纳入 `nice >= 10`），并在定时校验中当已限幅 Tier 2 线程 `demand >= 240` 时自动触发重扫松绑；升级 `KFAS_VERSION` 至 `1.3.4`。
+  - **回退**：`git revert 914f45477c`。
+
+### 2026-12-03
+
+- **`0e99485604`** — `sched/walt: tune silver rtg_boost_freq, conservative_pl, and WALT PELT default`
+  - **改动文件**：`kernel/sched/walt/cpufreq_walt.c`、`kernel/sched/walt/sysctl.c`、`kernel/sched/pelt.c`
+  - **内容**：将 SM8550 小核簇 `DEFAULT_SILVER_RTG_BOOST_FREQ` 由 `1000000` 下调至 `787200 kHz`（对齐高通 SM8650 与同平台量产 `post-boot` 配置，避免轻交互将 `policy0` 钳位在 `1017.6 MHz`）；默认开启 `sysctl_sched_conservative_pl = 1`（仍支持 `/proc/sys/walt/sched_conservative_pl` 实时热切）；在 `CONFIG_SCHED_WALT` 下忽略开机命令行 `sysctl.kernel.sched_pelt_multiplier=4` 注入，保持 WALT 下 `1x` PELT 默认值并保留用户态运行时自由修改。
+  - **回退**：`git revert 0e99485604`。
+
+- **`202587807e`** — `sched/walt: restrict WALT_BINDER_MVP to stock RTG/RT and KFAS paths`
+  - **改动文件**：`kernel/sched/walt/walt_cfs.c`
+  - **内容**：部分回退 `c92a22bda8`，移除对常规 `nice <= -4` CFS 线程的宽泛同步 Binder `WALT_LOW_LATENCY_BINDER` 扩展（消除短视频/流媒体高优线程池导致的过度 IPI 抢占与跨簇迁移），保留高通原生 `RTG <-> RT` 路径、`WALT_LOW_LATENCY_KFAS` 同步继承路径以及 `binder_restore_priority_hook()` 空闲归还清理修复。
+  - **回退**：`git revert 202587807e`。
+
+- **`5fd1bff5ff`** — `Revert "sched/walt: uclamp based frequency guidance"`
+  - **改动文件**：`kernel/sched/walt/walt.c`、`kernel/sched/walt/walt.h`
+  - **内容**：回退 `b2b9f26eb8`（`WALT_CPUFREQ_UCLAMP` 入队/出队即时调频回调），消除绕过 16ms WALT 窗口配合非对称升降频限速引起的高频点滞留与多余调频开销；原生 `cpufreq_walt` 基于 `uclamp_rq_util_with()` 的频率下限钳位与 EAS 放核完整保留。
+  - **回退**：`git revert 5fd1bff5ff`。
 
 ### 2026-12-01
 
@@ -73,12 +114,12 @@
 
 ### 2026-11-28
 
-- **`c92a22bda8`** — `sched/walt: extend WALT_BINDER_MVP inheritance for sync UI IPC`（**可按需调整项**）
+- **`c92a22bda8`** — `sched/walt: extend WALT_BINDER_MVP inheritance for sync UI IPC`（**后续已由 `202587807e` 收窄为原生 RTG/RT + KFAS 路径并保留归还清理**）
   - **改动文件**：`kernel/sched/walt/walt_cfs.c`
   - **内容**：针对 AOSP/LineageOS 中 `RenderThread`、`wmshell.*`、`ll.splashscreen` 与 `top-app` 高优 UI 线程运行在 `SCHED_NORMAL`（`nice -4..-10`）而非 `SCHED_FIFO` 导致原生 `walt_binder_low_latency_set()` 漏判同步 UI Binder IPC 的盲区，仅对同步事务（`sync == true`，不触碰 `oneway` 异步事务）扩展 `WALT_LOW_LATENCY_BINDER` 触发条件（覆盖任意 RT 线程本身及 `prio <= DEFAULT_PRIO - 4` 的 `top-app` RTG / 关键 UI 动画线程），复用高通原生 `WALT_BINDER_MVP`（自带 3ms `WALT_MVP_SLICE`、`task_util < 325` 与 500ms/100ms MVP 节流保护，不强改 `SCHED_FIFO`）；并在 `binder_restore_priority_hook()` 中当 Binder 线程结束全部事务回到空闲等待时精准清除借出的 `WALT_LOW_LATENCY_BINDER` 标签。
-  - **回退**：`git revert c92a22bda8`。
+  - **回退**：`git revert c92a22bda8`（注：`202587807e` 已移除宽泛 CFS 触发分支）。
 
-- **`b2b9f26eb8`** — `sched/walt: uclamp based frequency guidance`（**已合入可选项，可单独回退/对比**）
+- **`b2b9f26eb8`** — `sched/walt: uclamp based frequency guidance`（**后续已由 `5fd1bff5ff` 回退**）
   - **改动文件**：`kernel/sched/walt/walt.h`、`kernel/sched/walt/walt.c`
   - **上游来源**：Qualcomm Innovation Center（CLO WALT，原作者：Ashay Jaiswal `<quic_ashayj@quicinc.com>`，`Change-Id: I2535a4327cb602859f51808ae9a2583624f1b2ab`）
   - **内容**：在 `struct walt_rq` 中追踪每运行队列 `uclamp_limit[UCLAMP_CNT]`，当 `enqueue`/`dequeue` 导致队列 `uclamp_min` 或 `uclamp_max` 变化时立刻触发 `waltgov_run_callback(rq, WALT_CPUFREQ_UCLAMP)` 通知 `cpufreq_walt` 调频（仍受 `waltgov` 升降频限速约束），不必等待 16ms 窗口 rollover。若后续实测发现回调过密或功耗不理想，可直接单独回退本提交。
@@ -250,9 +291,10 @@
 
 | 状态 | 特性 | Commit SHA | 说明与后续调整方式 |
 | :--- | :--- | :--- | :--- |
-| **已合入（可随时热关/单撤）** | WALT 后台优先级去 cgroup 升压过滤（`sched_bg_prio_filter`） | `6bec1bc341` | 过滤 `prio >= 130`（`nice >= 10`）且无逐线程 `uclamp_min` 的后台线程免受 `top-app`/`foreground` 升压广播误伤；运行时写 `0` 至 `/proc/sys/walt/sched_bg_prio_filter` 即时回退原版行为，或 `git revert 6bec1bc341` 撤回 |
-| **已合入（可随时单撤）** | WALT `uclamp` 频导回调（`WALT_CPUFREQ_UCLAMP`） | `b2b9f26eb8` | 入队/出队 `rq` `uclamp` 变化即触发调频回调，响应更跟手；若实测功耗或抖频不理想，执行 `git revert b2b9f26eb8` 即可无损撤回 |
-| **已合入（可随时微调）** | 同步 Binder UI `WALT_BINDER_MVP` 补盲 | `c92a22bda8` | 覆盖 AOSP/LineageOS 同步 UI/RT Binder 链路，受 3ms 时间片与 500ms/100ms 节流保护；如需收紧/放宽触发门槛或撤回，直接调整或 `git revert c92a22bda8` |
+| **已合入（可随时热关/单撤）** | WALT 后台优先级去 cgroup 升压过滤（`sched_bg_prio_filter`） | `6bec1bc341` / `0b2cc7d26f` | 过滤 `prio >= 130`（`nice >= 10`）且无逐线程 `uclamp_min` 的后台线程免受 `top-app`/`foreground` 升压广播误伤；运行时写 `0` 至 `/proc/sys/walt/sched_bg_prio_filter` 即时回退原版行为 |
+| **已合入（支持运行时热调）** | 小核 `rtg_boost_freq=787.2MHz` 与 `sched_conservative_pl=1` | `0e99485604` | 可通过 `/sys/devices/system/cpu/cpufreq/policy0/walt/rtg_boost_freq` 与 `/proc/sys/walt/sched_conservative_pl` 实时切换对比，或 `git revert 0e99485604` 撤回 |
+| **已回退（`5fd1bff5ff`）** | WALT `uclamp` 频导回调（`WALT_CPUFREQ_UCLAMP`） | `b2b9f26eb8` / `5fd1bff5ff` | 实测绕过 16ms 窗口在短视频等场景引发高频点滞留，已由 `5fd1bff5ff` 完整回退（A/B 热测滑动功耗显著下降） |
+| **已收窄（`202587807e`）** | 同步 Binder `WALT_BINDER_MVP` 范围与归还清理 | `c92a22bda8` / `202587807e` | 已移除 `nice <= -4` 宽泛触发，仅保留原生 `RTG<->RT`、`WALT_LOW_LATENCY_KFAS` 与 `binder_restore_priority_hook()` 空闲清理修复 |
 | **待观察（暂未合入）** | 同核竞争抢占优化（BORE / EEVDF 思路） | — | 仅影响同核 CFS 抢占顺序、不干涉 WALT 选核/调频；待当前版本实测确认重并发前台是否仍有痛点后再做 A/B 评估 |
 | **待观察（暂未合入）** | `/vendor/etc/powerhint.json` `INTERACTION` 参数 | — | 仅在当前原生状态实测抓到明确耗电/掉帧 trace 证据后再评估，不做盲目覆盖 |
 
