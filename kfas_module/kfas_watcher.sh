@@ -17,10 +17,16 @@ CUR_PID="0"
 LAST_PKG=""
 FIFO=""
 LPID=""
+CFG_STAMP=""
+GAMES_CACHE=""
+GAMES_LOADED=0
+FOUND_FPS=""
+DAILY_EN_VAL="0"
 
 cleanup_watcher() {
     [ -n "$LPID" ] && kill "$LPID" 2>/dev/null
     [ -n "$FIFO" ] && rm -f "$FIFO" 2>/dev/null
+    [ -n "$CFG_STAMP" ] && rm -f "$CFG_STAMP" 2>/dev/null
     exit 0
 }
 trap cleanup_watcher INT TERM HUP EXIT
@@ -29,24 +35,89 @@ log_err() {
     [ -d /sdcard/Android/kfas ] && echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$ERRLOG" 2>/dev/null
 }
 
+trim_str() {
+    _ts="$1"
+    _ts="${_ts%$'\r'}"
+    while :; do
+        case "$_ts" in
+            ' '*|'	'*) _ts=${_ts#?} ;;
+            *) break ;;
+        esac
+    done
+    while :; do
+        case "$_ts" in
+            *' '|*'	') _ts=${_ts%?} ;;
+            *) break ;;
+        esac
+    done
+}
+
+make_cfg_stamp() {
+    for d in /dev /data/local/tmp; do
+        f="$d/.kfas_cfg_$$"
+        if : > "$f" 2>/dev/null; then
+            CFG_STAMP="$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+reload_games_if_needed() {
+    if [ ! -f "$CFG" ]; then
+        GAMES_CACHE=""
+        GAMES_LOADED=0
+        return
+    fi
+    [ -n "$CFG_STAMP" ] || make_cfg_stamp || true
+    if [ "$GAMES_LOADED" = "1" ] && [ -n "$CFG_STAMP" ] && [ ! "$CFG" -nt "$CFG_STAMP" ]; then
+        return
+    fi
+
+    _cache="|"
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        trim_str "$_line"
+        _line="$_ts"
+        case "$_line" in
+            ''|\#*) continue ;;
+            *=*) ;;
+            *) continue ;;
+        esac
+        _k=${_line%%=*}
+        _v=${_line#*=}
+        while :; do
+            case "$_k" in
+                *\"*) _k=${_k%%\"*}${_k#*\"} ;;
+                *) break ;;
+            esac
+        done
+        trim_str "$_k"; _k="$_ts"
+        trim_str "$_v"; _v="$_ts"
+        if [ -n "$_k" ] && [ -n "$_v" ]; then
+            _cache="${_cache}${_k}=${_v}|"
+        fi
+    done < "$CFG"
+    GAMES_CACHE="$_cache"
+    GAMES_LOADED=1
+    if [ -n "$CFG_STAMP" ]; then
+        touch -r "$CFG" "$CFG_STAMP" 2>/dev/null || : > "$CFG_STAMP" 2>/dev/null || true
+    fi
+}
+
 lookup_game_fps() {
-    pkg="$1"
-    [ -f "$CFG" ] || return 1
-    awk -F'=' -v p="$pkg" '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-        {
-            k = $1; v = $2
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-            gsub(/"/, "", k)
-            if (k == p && v != "") {
-                print v
-                found = 1
-                exit
-            }
-        }
-        END { if (!found) exit 1 }
-    ' "$CFG"
+    FOUND_FPS=""
+    reload_games_if_needed
+    case "$GAMES_CACHE" in
+        *"|$1="*)
+            _rest=${GAMES_CACHE#*"|$1="}
+            FOUND_FPS=${_rest%%"|"*}
+            ;;
+    esac
+}
+
+read_daily_enable() {
+    DAILY_EN_VAL="0"
+    [ -r "$KFAS_DAILY_EN" ] && read -r DAILY_EN_VAL < "$KFAS_DAILY_EN" 2>/dev/null || true
 }
 
 # Strictly exclude banking, payment, wallet, and critical system packages from daily assist.
@@ -121,7 +192,8 @@ attach_daily() {
     pkg="$1"
     [ "$CUR_KIND" = "game" ] && detach_all
     [ -w "$KFAS_DAILY_PID" ] || { detach_all; return; }
-    [ "$(cat "$KFAS_DAILY_EN" 2>/dev/null)" = "1" ] || { detach_all; return; }
+    read_daily_enable
+    [ "$DAILY_EN_VAL" = "1" ] || { detach_all; return; }
 
     if is_daily_excluded "$pkg"; then
         detach_all
@@ -145,10 +217,16 @@ handle_pkg() {
     [ -n "$pkg" ] || return
     [ "$pkg" = "$CUR_PKG" ] && [ "$CUR_PID" != "0" ] && [ -d "/proc/$CUR_PID" ] && return
 
-    fps=$(lookup_game_fps "$pkg")
-    if [ -n "$fps" ]; then
-        attach_game "$pkg" "$fps"
+    lookup_game_fps "$pkg"
+    if [ -n "$FOUND_FPS" ]; then
+        attach_game "$pkg" "$FOUND_FPS"
     else
+        [ "$CUR_KIND" = "game" ] && detach_all
+        read_daily_enable
+        if [ "$DAILY_EN_VAL" != "1" ]; then
+            [ "$CUR_PID" != "0" ] && detach_all
+            return
+        fi
         attach_daily "$pkg"
     fi
 }
@@ -223,7 +301,17 @@ while true; do
                 ;;
             *wm_set_resumed_activity*:*|*wm_resumed_activity*:*)
                 # Format: I/wm_set_resumed_activity( 2007): [0,com.pkg/.Activity,...]
-                pkg=$(printf '%s\n' "$line" | sed -n 's/.*\[[0-9]*,\([^\/,]*\)\/.*/\1/p')
+                case "$line" in
+                    *'['*','*'/'*)
+                        _tmp=${line#*'['}
+                        _tmp=${_tmp%%/*}
+                        pkg=${_tmp##*,}
+                        case "$pkg" in
+                            ''|*[!a-zA-Z0-9._-]*) pkg="" ;;
+                        esac
+                        ;;
+                    *) pkg="" ;;
+                esac
                 if [ -n "$pkg" ]; then
                     LAST_PKG="$pkg"
                     handle_pkg "$pkg"

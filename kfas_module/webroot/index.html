@@ -129,64 +129,6 @@ body {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
 }
 
-/* Metrics */
-.metrics {
-  display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px;
-}
-.m-box { background: var(--fill); border-radius: 13px; padding: 10px 11px; }
-.m-k { font-size: 11px; color: var(--muted); }
-.m-v { font-size: 19px; font-weight: 800; margin-top: 2px; font-variant-numeric: tabular-nums; }
-.m-u { font-size: 11px; font-weight: 600; color: var(--muted); margin-left: 2px; }
-.bar { height: 4px; background: var(--line); border-radius: 999px; margin-top: 6px; overflow: hidden; }
-.bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width 0.25s; }
-
-/* Collapsible details */
-details.fold {
-  margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px;
-}
-details.fold > summary {
-  list-style: none; cursor: pointer; font-size: 12px; font-weight: 600;
-  color: var(--muted); display: flex; justify-content: space-between; align-items: center;
-  user-select: none;
-}
-details.fold > summary::-webkit-details-marker { display: none; }
-details.fold > summary::after { content: "▾"; font-size: 13px; transition: 0.15s; }
-details.fold[open] > summary::after { transform: rotate(180deg); }
-.fold-body { margin-top: 10px; }
-
-.kv-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
-.kv {
-  background: var(--fill); border-radius: 10px; padding: 7px 10px;
-  display: flex; justify-content: space-between; font-size: 12px;
-}
-.kv span { color: var(--muted); }
-.kv strong { font-variant-numeric: tabular-nums; }
-.cl-list { display: grid; gap: 6px; margin-top: 8px; }
-.cl-row {
-  background: var(--fill); border-radius: 10px; padding: 7px 10px;
-  display: flex; justify-content: space-between; font-size: 12px;
-}
-
-/* Thread table inside details */
-.th-wrap { overflow-x: auto; margin-top: 10px; }
-table.th { width: 100%; border-collapse: collapse; font-size: 11.5px; }
-table.th th {
-  text-align: left; color: var(--muted); font-weight: 600; padding: 5px 4px;
-  border-bottom: 1px solid var(--line);
-}
-table.th td {
-  padding: 6px 4px; border-bottom: 1px solid var(--line);
-  font-variant-numeric: tabular-nums; white-space: nowrap;
-}
-.t-badge {
-  display: inline-block; padding: 1px 5px; border-radius: 5px; font-size: 10px; font-weight: 700;
-}
-.t-T0 { background: var(--err-bg); color: var(--err); }
-.t-T1 { background: var(--accent-bg); color: var(--accent); }
-.t-T2 { background: var(--fill); color: var(--muted); }
-.ok-txt { color: var(--ok); font-weight: 700; }
-.warn-txt { color: var(--warn); font-weight: 700; }
-
 /* Switches */
 .sw-row {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -308,7 +250,6 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
       <span class="ver-tag" id="kfas-ver">v--</span>
     </div>
     <div class="top-acts">
-      <button class="chip-btn" id="btn-live">● 实时</button>
       <button class="chip-btn" id="btn-refresh">↻</button>
     </div>
   </header>
@@ -333,53 +274,6 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
         <button data-mode="performance">性能</button>
         <button data-mode="fast">极速</button>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="head">
-        <div class="title">实时监测</div>
-        <span class="pill ok" id="bn-pill">稳帧</span>
-      </div>
-      <div class="metrics">
-        <div class="m-box">
-          <div class="m-k">帧率</div>
-          <div class="m-v" id="v-fps">--<span class="m-u">fps</span></div>
-        </div>
-        <div class="m-box">
-          <div class="m-k">算力负载</div>
-          <div class="m-v" id="v-perf">0<span class="m-u">%</span></div>
-          <div class="bar"><div class="bar-fill" id="v-perf-bar" style="width:0%"></div></div>
-        </div>
-        <div class="m-box">
-          <div class="m-k">温度 / GPU</div>
-          <div class="m-v" id="v-temp">--<span class="m-u">°C</span></div>
-        </div>
-      </div>
-
-      <details class="fold" id="fold-detail">
-        <summary>展开详情（频段 · 总线 · 线程落核）</summary>
-        <div class="fold-body">
-          <div class="kv-grid">
-            <div class="kv"><span>帧耗时 / 执行</span><strong id="v-fe">--</strong></div>
-            <div class="kv"><span>排队 / 缓冲</span><strong id="v-dd">--</strong></div>
-            <div class="kv"><span>GPU 状态</span><strong id="v-gpu">--</strong></div>
-            <div class="kv"><span>L3 / DDR 总线</span><strong id="v-dcvs">--</strong></div>
-            <div class="kv"><span>帧前 / 中帧救帧</span><strong id="v-rescues">0 / 0</strong></div>
-            <div class="kv"><span>目标帧率</span><strong id="v-tfps">--</strong></div>
-          </div>
-          <div class="cl-list" id="cluster-list"></div>
-          <div class="th-wrap">
-            <table class="th">
-              <thead>
-                <tr><th>层</th><th>核</th><th>负载</th><th>uclamp</th><th>线程</th></tr>
-              </thead>
-              <tbody id="thread-tbody">
-                <tr><td colspan="5" class="empty">当前无受管活跃线程</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </details>
     </div>
 
     <div class="foot" id="foot-meta">--</div>
@@ -502,7 +396,7 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
 </div>
 
 <nav class="tabs">
-  <button class="active" data-tab="tab-status">状态</button>
+  <button class="active" data-tab="tab-status">控制</button>
   <button data-tab="tab-games">游戏</button>
   <button data-tab="tab-settings">设置</button>
 </nav>
@@ -511,10 +405,10 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
 <script>
 const CTL = '/data/adb/modules/kfas_ctrl/kfas_ctl.sh';
 const $ = id => document.getElementById(id);
-let cbSeq = 0, liveTimer = null, inFlight = false, installedApps = [], lastGamesSig = '', lastTuneSig = '';
+let cbSeq = 0, inFlight = false, installedApps = [], lastGamesSig = '', lastTuneSig = '';
 const labelCache = new Map();
 const state = {
-  meta: {}, status: {}, clusters: [], topoLine: '', threads: [],
+  meta: {}, status: {}, topoLine: '',
   tuning: {}, games: [], log: '', editTuneMode: 'balance',
 };
 const TUNE_FIELDS = [
@@ -597,9 +491,9 @@ function parseSnapshot(raw) {
   }
   state.meta = meta;
 
-  const st = {}, clusters = [];
+  const st = {};
   for (const l of (sec.STATUS || [])) {
-    if (l.startsWith('cluster')) { clusters.push(l); continue; }
+    if (l.startsWith('cluster')) continue;
     if (l.startsWith('dcvs:')) {
       for (const tok of l.replace(/^dcvs:\s*/, '').split(/\s+/)) {
         const i = tok.indexOf('=');
@@ -613,20 +507,9 @@ function parseSnapshot(raw) {
     }
   }
   state.status = st;
-  state.clusters = clusters;
 
   const thLines = sec.THREADS || [];
   state.topoLine = thLines[0] || '';
-  state.threads = [];
-  for (const l of thLines.slice(2)) {
-    const p = l.split('\t');
-    if (p.length >= 8) {
-      state.threads.push({
-        tid: p[0], tier: p[1], assign: Number(p[2]), actual: Number(p[3]),
-        demand: p[4], uclamp: p[6], comm: p.slice(7).join('\t'),
-      });
-    }
-  }
 
   const tuning = {};
   for (const l of (sec.TUNING || [])) {
@@ -656,8 +539,6 @@ function parseSnapshot(raw) {
   loadAppLabels(games.map(g => g.pkg));
   state.log = (sec.LOG || []).join('\n').trim();
 }
-
-const fmtMs = us => { const v = Number(us); return isFinite(v) && v > 0 ? (v / 1000).toFixed(1) + 'ms' : '--'; };
 
 function renderAll() {
   const m = state.meta, st = state.status, present = m.kfas_present === '1';
@@ -697,76 +578,6 @@ function renderAll() {
   document.querySelectorAll('#mode-grid button').forEach(b => {
     b.classList.toggle('active', b.dataset.mode === curMode);
   });
-
-  // Hero 3 metrics
-  $('v-fps').innerHTML = (st.cur_fps && st.cur_fps !== '0.0' ? st.cur_fps : '--') + '<span class="m-u">fps</span>';
-  const perfNum = Math.max(0, Math.min(1000, Number((st.perf || '0').split('/')[0]) || 0));
-  const perfPct = Math.round(perfNum / 10);
-  $('v-perf').innerHTML = perfPct + '<span class="m-u">%</span>';
-  $('v-perf-bar').style.width = perfPct + '%';
-
-  const tempMc = Number((st.cpu_temp || '').replace('mC', ''));
-  const gpuBusy = (st.busy || '').replace('%', '');
-  $('v-temp').innerHTML = (tempMc > 0 ? Math.round(tempMc / 1000) + '<span class="m-u">°C</span>' : '--') +
-    (st.valid === '1' ? '<span class="m-u"> / ' + gpuBusy + '%</span>' : '');
-
-  const bn = st.bn || 'OK', bnEl = $('bn-pill');
-  if (st.rendering !== '1') {
-    bnEl.textContent = '待机';
-    bnEl.className = 'pill muted';
-  } else {
-    bnEl.textContent = bn === 'OK' ? '稳帧' : bn === 'CPU' ? 'CPU 压力' : bn === 'SCHED' ? '调度排队' : 'GPU 瓶颈';
-    bnEl.className = 'pill ' + (bn === 'OK' ? 'ok' : bn === 'CPU' ? 'err' : bn === 'SCHED' ? 'warn' : 'gpu');
-  }
-
-  // Detail fold
-  $('v-fe').textContent = fmtMs(st.frame) + ' / ' + fmtMs(st.exec);
-  $('v-dd').textContent = fmtMs(st.delay) + ' / ' + fmtMs(st.dq_wait);
-  $('v-gpu').textContent = st.valid === '1' ? ((st.freq || '--') + ' · ' + (st.busy || '0%')) : '--';
-  if (st.dcvs_bridge === '1') {
-    const l3 = Number((st.dcvs_l3 || '0').split('/')[0]) || 0;
-    const ddr = Number((st.dcvs_ddr || '0').split('/')[0]) || 0;
-    $('v-dcvs').textContent = (l3 ? Math.round(l3 / 1000) + 'M' : '自动') + ' / ' + (ddr ? Math.round(ddr / 1000) + 'M' : '自动');
-  } else {
-    $('v-dcvs').textContent = '未桥接';
-  }
-  $('v-rescues').textContent = (st.pre_rescues || '0') + ' / ' + (st.rescues || '0');
-  $('v-tfps').textContent = st.target_fps && st.target_fps !== '0' ? (st.target_fps + ' Hz') : '--';
-
-  const clRoot = $('cluster-list');
-  clRoot.replaceChildren();
-  const names = ['小核 A510', '中核 A715', '超大核 X3'];
-  state.clusters.forEach((line, idx) => {
-    const minK = Number((/min=(\d+)/.exec(line) || [])[1] || 0);
-    const maxK = Number((/max=(\d+)/.exec(line) || [])[1] || 0);
-    const kneeK = Number((/knee=(\d+)/.exec(line) || [])[1] || 0);
-    const row = document.createElement('div');
-    row.className = 'cl-row';
-    const l = document.createElement('span');
-    l.textContent = (names[idx] || ('簇 ' + idx)) + (kneeK ? ' · 拐点 ' + Math.round(kneeK / 1000) + 'M' : '');
-    const r = document.createElement('strong');
-    r.textContent = (minK ? Math.round(minK / 1000) + 'M' : '释放') + ' ~ ' + (maxK ? Math.round(maxK / 1000) + 'M' : '无上限');
-    row.append(l, r);
-    clRoot.append(row);
-  });
-
-  // Threads table
-  const tb = $('thread-tbody');
-  tb.replaceChildren();
-  if (!state.threads.length) {
-    tb.innerHTML = '<tr><td colspan="5" class="empty">当前无受管活跃线程</td></tr>';
-  } else {
-    for (const t of state.threads.slice(0, 20)) {
-      const tr = document.createElement('tr');
-      const dst = t.assign >= 0 ? ('c' + t.assign) : '-';
-      const cls = t.assign < 0 ? '' : (t.assign === t.actual ? 'ok-txt' : 'warn-txt');
-      tr.innerHTML = `<td><span class="t-badge t-${t.tier}">${t.tier}</span></td>` +
-        `<td class="${cls}">${dst}→c${t.actual}</td>` +
-        `<td>${t.demand}</td><td>${t.uclamp}</td><td></td>`;
-      tr.lastElementChild.textContent = t.comm;
-      tb.append(tr);
-    }
-  }
 
   // Footer meta
   const waltOk = state.topoLine.includes('walt_bridge=1');
@@ -1035,13 +846,6 @@ $('btn-detach').onclick = async () => {
   try { await ctl('detach'); toast('已断开会话'); await refresh(true); } catch (e) { toast(e.message); }
 };
 $('btn-refresh').onclick = () => refresh(false);
-$('btn-live').onclick = () => {
-  if (liveTimer) {
-    clearInterval(liveTimer); liveTimer = null; $('btn-live').classList.remove('on');
-  } else {
-    liveTimer = setInterval(() => { if (!document.hidden) refresh(true); }, 1500); $('btn-live').classList.add('on'); refresh(true);
-  }
-};
 
 refresh(false);
 </script>

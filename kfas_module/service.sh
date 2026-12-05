@@ -41,5 +41,5 @@ sleep 0.2
 for p in $(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}'); do
     [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill -9 "$p" 2>/dev/null || true
 done
-rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* 2>/dev/null || true
+rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* /dev/.kfas_cfg_* /data/local/tmp/.kfas_cfg_* 2>/dev/null || true
 setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &
