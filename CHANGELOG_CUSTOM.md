@@ -22,7 +22,7 @@
 | **省电与唤醒** | **RCU_LAZY** 默认启用；**`CONFIG_KFENCE_DEFERRABLE=y`** 避免每 500ms 强唤醒空闲核；**省电工作队列**默认开启；唤醒/定时/PCI PME 省电微调；静默 AVC audit 与 Binder 调试日志 | `# CONFIG_RCU_LAZY_DEFAULT_OFF is not set`、`CONFIG_KFENCE_DEFERRABLE=y`、`CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`、`security/lsm_audit.c`、`drivers/android/binder.c` |
 | **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；EROFS `z_erofs_pcluster_readmore()` 越界扫描修复；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/erofs/zdata.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
 | **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复）；下调小核 `DEFAULT_SILVER_RTG_BOOST_FREQ` 至 `787.2 MHz`、默认开启 `sched_conservative_pl=1` 并在 WALT 下锁定开机命令行 PELT 为 `1x`；保留原生同步 Binder `RTG<->RT` / `KFAS` MVP 继承并补齐空闲归还清理；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair,pelt}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
-| **游戏控帧（KFAS）** | 内置 **KFAS v1.3.4**（Kernel Frame-Aware Scheduler）：默认仅对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS` 能效拐点、线程分层放核与高通 L3/DDR 总线 DCVS；`daily_enable` 默认关闭且开机不跨重启持久化，确保日常非游戏应用 100% 保持原生 WALT | `drivers/kfas/`、`kfas_module/`、`CONFIG_KFAS=y` |
+| **游戏控帧与日用触控调度（KFAS）** | 内置 **KFAS v1.4.0**（Kernel Frame-Aware Scheduler）：游戏态默认对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS`、线程分层放核与高通 L3/DDR 总线 DCVS；日用态内置 `kfas_touch.c` 四档触控调度状态机（`powersave` / `balance` / `performance` / `fast`，开机默认 `daily_sched_enable=0` 关闭），通过内核 `input_handler` 监听触屏按下/移动/抬起及保持定时器直接切换独立 `daily_max_req`/`daily_min_req`、WALT `up/down_rate_limit_us`/`hispeed_freq` 与引用计数 `sched_boost`，进出游戏自动原子挂起与恢复日用策略；保留 `daily_enable` 开机强制归零 | `drivers/kfas/`、`include/linux/kfas.h`、`kernel/sched/walt/{walt,cpufreq_walt}.c`、`kfas_module/`（`v1.6.0`）、`CONFIG_KFAS=y` |
 | **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink，已合入写完成无锁计数快路径、Binder 事务快速退出与栈清零下沉、Netfilter 空名单零开销直放行、GENL 监听者门控、异步清理降级容错） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
 
@@ -31,6 +31,22 @@
 ## 二、详细变更日志（按时间倒序）
 
 ### 2026-12-07
+
+- **`980f2cdf4f`** — `kfas_module: v1.6.0 kernel-native daily scheduler integration and one-time lean PowerHAL`
+  - **改动文件**：`kfas_module/kfas_daily.sh`、`kfas_module/kfas_ctl.sh`、`kfas_module/kfas_watcher.sh`、`kfas_module/service.sh`、`kfas_module/uninstall.sh`、`kfas_module/customize.sh`、`kfas_module/module.prop`、`kfas_module/README.md`、`kfas_module/webroot/index.html`
+  - **内容**：
+    - `kfas_daily.sh`：自动检测 `/sys/kernel/kfas/daily_sched_enable`；在新内核上仅开机通过临时挂载载入即卸一次精简静态护栏 PowerHAL（保留 `/dev/cpuset/sf/cpus`、`UclampTALatency` 与短总线 `LAUNCH`，移除 CPU 速率/升频点/`sched_boost` 节点），后续切换档位与进出游戏不再重启 PowerHAL；在旧版内核上保留完整临时重载 PowerHAL 回退路径并保持 `/proc/1/mountinfo` 零残留；
+    - `kfas_daily.sh` & `uninstall.sh`：建立 `/dev/cpuset/sf` 迁入 `surfaceflinger` 与显示合成器线程避免被困小核；退出/卸载时迁回 `system-background` 并清理目录与原厂状态；
+    - `kfas_ctl.sh`、`service.sh`、`kfas_watcher.sh`、`webroot/index.html`：独立维护游戏四档与日用四档状态、新增 `kernel_daily_sched` 快照字段并升级模块至 `v1.6.0`（`10600`）。
+  - **回退**：`git revert 980f2cdf4f`（或与 `3f1e7be5b0` 按逆序联合回退：`git revert 980f2cdf4f 3f1e7be5b0`）。
+
+- **`3f1e7be5b0`** — `drivers: kfas: add built-in 4-mode touch-driven daily scheduler with game exclusion (v1.4.0)`
+  - **改动文件**：`include/linux/kfas.h`、`kernel/sched/walt/walt.h`、`kernel/sched/walt/cpufreq_walt.c`、`kernel/sched/walt/walt.c`、`drivers/kfas/Makefile`、`drivers/kfas/kfas_internal.h`、`drivers/kfas/kfas_freq.c`、`drivers/kfas/kfas_touch.c`、`drivers/kfas/kfas_main.c`、`drivers/kfas/kfas_sysfs.c`
+  - **内容**：
+    - `include/linux/kfas.h` & `kernel/sched/walt/{walt.h,cpufreq_walt.c,walt.c}`：在 `kfas_walt_ops` 扩展 `set_sched_boost()` 与 `set_cluster_gov_params()`，于 `cpufreq_walt.c` 新增 `waltgov_set_kfas_params()` 在持锁规范下动态更新各簇 `up_rate_limit_us`/`down_rate_limit_us`、`hispeed_freq` 与 `rtg_boost_freq`；
+    - `drivers/kfas/{kfas_internal.h,kfas_freq.c}`：为每簇新增独立于游戏 `max_req`/`min_req` 的 `daily_max_req`/`daily_min_req` `FreqQoS` 句柄，版本号升至 `1.4.0`；
+    - `drivers/kfas/{kfas_touch.c,kfas_main.c,kfas_sysfs.c,Makefile}`：注册 `input_handler` `"kfas-touch"` 监听触屏按下/移动看门狗与松手延时回落，驱动 `powersave`/`balance`/`performance`/`fast` 四档配置及配对引用计数 `sched_boost`；在 `kfas_session_start_locked()` 自动挂起并释放全部日用约束，在 `kfas_session_stop_locked()` 无缝恢复；新增 `/sys/kernel/kfas/{daily_sched_enable,daily_sched_mode,daily_sched_hold_ms,daily_sched_status}` 节点（`daily_sched_enable` 默认 `0`）。
+  - **回退**：`git revert 3f1e7be5b0`。
 
 - **`4a02762f93`** — `drivers: rekernel: optimize hot paths and harden lifecycle (sync KuryxCherry/Re-Kernel@753c4fc04c)`
   - **改动文件**：`drivers/rekernel/rekernel_internal.h`、`drivers/rekernel/rekernel_main.c`、`drivers/rekernel/rekernel_binder.c`、`drivers/rekernel/rekernel_netfilter.c`、`drivers/rekernel/rekernel_netlink.c`、`drivers/rekernel/rekernel_signal.c`
