@@ -23,12 +23,24 @@
 | **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；EROFS `z_erofs_pcluster_readmore()` 越界扫描修复；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/erofs/zdata.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
 | **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复）；下调小核 `DEFAULT_SILVER_RTG_BOOST_FREQ` 至 `787.2 MHz`、默认开启 `sched_conservative_pl=1` 并在 WALT 下锁定开机命令行 PELT 为 `1x`；保留原生同步 Binder `RTG<->RT` / `KFAS` MVP 继承并补齐空闲归还清理；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair,pelt}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
 | **游戏控帧（KFAS）** | 内置 **KFAS v1.3.4**（Kernel Frame-Aware Scheduler）：默认仅对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS` 能效拐点、线程分层放核与高通 L3/DDR 总线 DCVS；`daily_enable` 默认关闭且开机不跨重启持久化，确保日常非游戏应用 100% 保持原生 WALT | `drivers/kfas/`、`kfas_module/`、`CONFIG_KFAS=y` |
-| **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
+| **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink，已合入写完成无锁计数快路径、Binder 事务快速退出与栈清零下沉、Netfilter 空名单零开销直放行、GENL 监听者门控、异步清理降级容错） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
 
 ---
 
 ## 二、详细变更日志（按时间倒序）
+
+### 2026-12-07
+
+- **`4a02762f93`** — `drivers: rekernel: optimize hot paths and harden lifecycle (sync KuryxCherry/Re-Kernel@753c4fc04c)`
+  - **改动文件**：`drivers/rekernel/rekernel_internal.h`、`drivers/rekernel/rekernel_main.c`、`drivers/rekernel/rekernel_binder.c`、`drivers/rekernel/rekernel_netfilter.c`、`drivers/rekernel/rekernel_netlink.c`、`drivers/rekernel/rekernel_signal.c`
+  - **内容**：同步个人 fork [`KuryxCherry/Re-Kernel@753c4fc04c`](https://github.com/KuryxCherry/Re-Kernel/commit/753c4fc04c)（基于上游 `Sakion-Team/Re-Kernel@ac08296`）的热路径精简与生命周期加固：
+    - `rekernel_binder.c`：为 `line_binder_write_done()` 增加待清理原子计数无锁快路径，空表时跳过全局 `binder_cleanup_lock` 自旋锁竞争；为 `line_binder_transaction()` 与 `line_binder_reply()` 增加前置冻结态快速返回，把 140 字节 RPC 令牌解析缓冲区下沉到命中的异步冻结分支并消除每次全量清零；
+    - `rekernel_netfilter.c`：增加监控 UID 原子计数，空名单时在 `rekernel_pkg_ipv4_ipv6_in()` 入口直接返回 `NF_ACCEPT`，跳过逐包 socket/UID 反查与 RCU 哈希表探测；
+    - `rekernel_netlink.c`：内置构建下 `rekernel_netlink_ready()` 通过 `genl_has_listeners()` 确认存在活跃用户态监听者再分配和构建消息；
+    - `rekernel_signal.c`：在 `line_signal()` 中先筛致命信号掩码再读取目标任务冻结态；
+    - `rekernel_internal.h` & `rekernel_main.c`：`line_is_frozen()` 在 `group_leader` 为空时返回 `false`；可选的异步 Binder 清理初始化失败时降级继续加载，并为卸载路径补充空工作队列保护。
+  - **回退**：`git revert 4a02762f93`。
 
 ### 2026-12-05
 
