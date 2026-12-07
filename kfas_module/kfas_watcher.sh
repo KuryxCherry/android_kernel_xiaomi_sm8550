@@ -9,12 +9,17 @@ KFAS_DIR="/sys/kernel/kfas"
 KFAS_TARGET="$KFAS_DIR/target"
 KFAS_DAILY_PID="$KFAS_DIR/daily_pid"
 KFAS_DAILY_EN="$KFAS_DIR/daily_enable"
+DAILY_SCHED_FLAG="/dev/.kfas_daily_sched"
+DAILY_MODE_FLAG="/dev/.kfas_daily_mode"
 ERRLOG="/sdcard/Android/kfas/kfas_error.log"
 
 CUR_KIND=""
 CUR_PKG=""
 CUR_PID="0"
 LAST_PKG=""
+SCENE_STATE="daily"
+DAILY_SCHED_VAL="0"
+DAILY_MODE_VAL="powersave"
 FIFO=""
 LPID=""
 CFG_STAMP=""
@@ -120,6 +125,39 @@ read_daily_enable() {
     [ -r "$KFAS_DAILY_EN" ] && read -r DAILY_EN_VAL < "$KFAS_DAILY_EN" 2>/dev/null || true
 }
 
+read_daily_sched() {
+    DAILY_SCHED_VAL="0"
+    [ -r "$DAILY_SCHED_FLAG" ] && read -r DAILY_SCHED_VAL < "$DAILY_SCHED_FLAG" 2>/dev/null || true
+    [ "$DAILY_SCHED_VAL" = "1" ] || DAILY_SCHED_VAL="0"
+}
+
+read_daily_mode() {
+    DAILY_MODE_VAL="powersave"
+    if [ -r "$DAILY_MODE_FLAG" ]; then
+        read -r _dm < "$DAILY_MODE_FLAG" 2>/dev/null || true
+        case "$_dm" in
+            powersave|balance|performance|fast) DAILY_MODE_VAL="$_dm" ;;
+        esac
+    fi
+}
+
+enter_game_scene() {
+    read_daily_sched
+    if [ "$DAILY_SCHED_VAL" = "1" ] && [ "$SCENE_STATE" != "game" ]; then
+        sh "$MODDIR/kfas_daily.sh" mode-game 2>/dev/null || true
+        SCENE_STATE="game"
+    fi
+}
+
+enter_daily_scene() {
+    read_daily_sched
+    if [ "$DAILY_SCHED_VAL" = "1" ] && [ "$SCENE_STATE" = "game" ]; then
+        read_daily_mode
+        sh "$MODDIR/kfas_daily.sh" mode-daily "$DAILY_MODE_VAL" 2>/dev/null || true
+        SCENE_STATE="daily"
+    fi
+}
+
 # Strictly exclude banking, payment, wallet, and critical system packages from daily assist.
 is_daily_excluded() {
     case "$1" in
@@ -146,6 +184,7 @@ is_daily_excluded() {
 detach_all() {
     if [ "$CUR_KIND" = "game" ] && [ "$CUR_PID" != "0" ]; then
         echo 0 > "$KFAS_TARGET" 2>/dev/null
+        enter_daily_scene
     elif [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" != "0" ]; then
         [ -w "$KFAS_DAILY_PID" ] && echo 0 > "$KFAS_DAILY_PID" 2>/dev/null
     fi
@@ -179,6 +218,7 @@ attach_game() {
         return
     fi
 
+    enter_game_scene
     if echo "$pid $fps" > "$KFAS_TARGET" 2>/dev/null; then
         CUR_KIND="game"
         CUR_PKG="$pkg"

@@ -9,8 +9,32 @@ until [ "$(getprop sys.boot_completed)" = "1" ] && [ -d /sdcard/Android ]; do
     sleep 2
 done
 
+# Wait for Qualcomm post-boot script to finish before applying daily scheduling
+_pb_tries=0
+while [ "$(getprop vendor.post_boot.parsed)" != "1" ] && [ "$_pb_tries" -lt 30 ]; do
+    _pb_tries=$((_pb_tries + 1))
+    sleep 1
+done
+
 mkdir -p "$USER_DIR"
 [ -f "$USER_DIR/games.conf" ] || cp -af "$MODDIR/games.conf" "$USER_DIR/games.conf"
+
+# Apply integrated daily scheduling (defaults to enabled + powersave if not set in tuning.conf)
+DS_VAL="1"
+DM_VAL="powersave"
+if [ -r "$USER_DIR/tuning.conf" ]; then
+    _ds=$(awk '$1 == "daily_sched" { v = $2 } END { print v }' "$USER_DIR/tuning.conf" 2>/dev/null)
+    [ "$_ds" = "0" ] && DS_VAL="0"
+    _dm=$(awk '$1 == "daily_mode" { v = $2 } END { print v }' "$USER_DIR/tuning.conf" 2>/dev/null)
+    case "$_dm" in
+        powersave|balance|performance|fast) DM_VAL="$_dm" ;;
+    esac
+fi
+printf '%s\n' "$DS_VAL" > /dev/.kfas_daily_sched 2>/dev/null || true
+printf '%s\n' "$DM_VAL" > /dev/.kfas_daily_mode 2>/dev/null || true
+if [ "$DS_VAL" = "1" ]; then
+    sh "$MODDIR/kfas_daily.sh" apply-base "$DM_VAL" >/dev/null 2>>"$ERRLOG" || true
+fi
 
 if [ ! -d "$KFAS_DIR" ]; then
     echo "[$(date '+%m-%d %H:%M:%S')] KFAS sysfs (/sys/kernel/kfas) not present" >> "$ERRLOG"

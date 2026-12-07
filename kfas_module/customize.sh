@@ -1,11 +1,12 @@
 #!/system/bin/sh
 MODVER=$(grep '^version=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2)
-ui_print "- Installing KFAS Controller ${MODVER:-v1.3.4} (Standalone Game-Only Controller + WebUI)"
+ui_print "- Installing KFAS Controller ${MODVER:-v1.6.0} (Game KFAS + 4-Mode Daily Scheduler + WebUI)"
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/kfas_ctl.sh" 0 0 0755
+set_perm "$MODPATH/kfas_daily.sh" 0 0 0755
 set_perm "$MODPATH/kfas_resolve_probes.sh" 0 0 0755
 set_perm "$MODPATH/kfas_watcher.sh" 0 0 0755
 if [ -d /sys/kernel/kfas ]; then

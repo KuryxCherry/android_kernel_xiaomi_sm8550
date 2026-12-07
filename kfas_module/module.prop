@@ -1,6 +1,6 @@
 id=kfas_ctrl
 name=KFAS Controller
-version=v1.3.5
-versionCode=10305
+version=v1.6.0
+versionCode=10600
 author=KuryxCherry
-description=Standalone game-only foreground watcher, libgui ELF offset resolver, kernel bg_prio_filter toggle, and WebUI for built-in Kernel Frame-Aware Scheduler (KFAS).
+description=Separate 4-mode Game KFAS + 4-mode Touch-Driven Daily WALT/FreqQoS/DDR scheduler (zero persistent mount leak), libgui ELF offset resolver, kernel bg_prio_filter toggle, and KernelSU WebUI.

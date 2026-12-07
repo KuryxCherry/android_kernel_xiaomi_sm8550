@@ -268,11 +268,28 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
         </div>
         <label class="sw" title="KFAS 总开关"><input type="checkbox" id="sw-enable" /><i></i></label>
       </div>
+      <div class="sub" style="margin-top:11px;margin-bottom:-6px">游戏档位 · KFAS</div>
       <div class="seg" id="mode-grid">
         <button data-mode="powersave">省电</button>
         <button data-mode="balance">均衡</button>
         <button data-mode="performance">性能</button>
         <button data-mode="fast">极速</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="head">
+        <div>
+          <div class="title">日用调度</div>
+          <div class="sub" id="daily-desc">日用四档调度 · 进游戏自动放开</div>
+        </div>
+        <label class="sw" title="日用调度总开关"><input type="checkbox" id="sw-daily-sched" /><i></i></label>
+      </div>
+      <div class="seg" id="daily-mode-grid">
+        <button data-dmode="powersave">省电</button>
+        <button data-dmode="balance">均衡</button>
+        <button data-dmode="performance">性能</button>
+        <button data-dmode="fast">极速</button>
       </div>
     </div>
 
@@ -569,6 +586,10 @@ function renderAll() {
   } else if (st.daily_active === '1') {
     pill.className = 'pill ok'; $('state-text').textContent = '日常加速中';
     $('session-desc').textContent = 'PID ' + (st.daily_pid || '-') + ' · UI ' + (st.daily_crit || 0) + ' / 隔离 ' + (st.daily_trash || 0);
+  } else if (m.daily_sched === '1') {
+    const dmLabel = {powersave:'省电',balance:'均衡',performance:'性能',fast:'极速'}[m.daily_mode] || '省电';
+    pill.className = 'pill ok'; $('state-text').textContent = '日用调度中';
+    $('session-desc').textContent = (m.kernel_daily_sched === '1' ? '内核态日用调度 · ' : '精简 PowerHAL · ') + dmLabel;
   } else {
     pill.className = 'pill muted'; $('state-text').textContent = '待机直通';
     $('session-desc').textContent = '原生 WALT · 零干预';
@@ -579,6 +600,24 @@ function renderAll() {
     b.classList.toggle('active', b.dataset.mode === curMode);
   });
 
+  const dsOn = m.daily_sched === '1';
+  const curDMode = m.daily_mode || 'powersave';
+  const dGrid = $('daily-mode-grid');
+  dGrid.style.opacity = dsOn ? '1' : '0.45';
+  dGrid.style.pointerEvents = dsOn ? 'auto' : 'none';
+  document.querySelectorAll('#daily-mode-grid button').forEach(b => {
+    b.classList.toggle('active', b.dataset.dmode === curDMode);
+  });
+  const dailyDescMap = {
+    powersave: '省电 · 1.79/2.19/2.34G · DDR 3.18G',
+    balance: '均衡 · 1.79/2.59/2.73G · DDR 4.22G',
+    performance: '性能 · 2.02/2.71/2.84G · DDR 4.22G',
+    fast: '极速 · 全频解锁 · DDR 4.22G'
+  };
+  $('daily-desc').textContent = dsOn
+    ? (dailyDescMap[curDMode] || '日用四档调度 · 进游戏自动放开')
+    : '已关闭 · 原生 PowerHAL 与 WALT';
+
   // Footer meta
   const waltOk = state.topoLine.includes('walt_bridge=1');
   const dcvsOk = st.dcvs_bridge === '1';
@@ -586,10 +625,12 @@ function renderAll() {
   $('foot-meta').textContent = kshort +
     ' · 哨兵 ' + (m.watcher_pid && m.watcher_pid !== '0' ? '✓' : '✕') +
     ' · WALT ' + (waltOk ? '✓' : '✕') +
-    ' · DCVS ' + (dcvsOk ? '✓' : '✕');
+    ' · DCVS ' + (dcvsOk ? '✓' : '✕') +
+    ' · 日用 ' + (m.daily_sched === '1' && m.powerhint_mounted === '1' ? '✓' : '✕');
 
   // Switches
   $('sw-enable').checked = m.enable === '1';
+  $('sw-daily-sched').checked = m.daily_sched === '1';
   $('sw-daily').checked = m.daily_enable === '1';
   $('sw-place').checked = m.placement_enable === '1';
   $('sw-workers').checked = m.contain_workers === '1';
@@ -781,7 +822,14 @@ document.querySelectorAll('#bg-filter-chips .chip').forEach(c => {
 
 document.querySelectorAll('#mode-grid button').forEach(b => {
   b.onclick = async () => {
-    try { await ctl('set', 'mode', b.dataset.mode); toast('已切换至 ' + b.textContent); await refresh(true); }
+    try { await ctl('set', 'mode', b.dataset.mode); toast('游戏已切换至 ' + b.textContent); await refresh(true); }
+    catch (e) { toast(e.message); }
+  };
+});
+
+document.querySelectorAll('#daily-mode-grid button').forEach(b => {
+  b.onclick = async () => {
+    try { await ctl('daily-mode', b.dataset.dmode); toast('日用已切换至 ' + b.textContent); await refresh(true); }
     catch (e) { toast(e.message); }
   };
 });
@@ -792,6 +840,11 @@ const bindSw = (id, key, name) => {
     try { await ctl('set', key, v); toast(name + (v === '1' ? ' 已开启' : ' 已关闭')); await refresh(true); }
     catch (err) { e.target.checked = !e.target.checked; toast(err.message); }
   };
+};
+$('sw-daily-sched').onchange = async e => {
+  const v = e.target.checked ? '1' : '0';
+  try { await ctl('daily-sched', v); toast('日用省电调度' + (v === '1' ? ' 已开启' : ' 已关闭')); await refresh(true); }
+  catch (err) { e.target.checked = !e.target.checked; toast(err.message); }
 };
 bindSw('sw-enable', 'enable', 'KFAS');
 bindSw('sw-daily', 'daily_enable', '日常加速');

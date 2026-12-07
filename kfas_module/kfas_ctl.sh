@@ -8,6 +8,8 @@ GAMES_CONF="$USER_DIR/games.conf"
 TUNING_CONF="$USER_DIR/tuning.conf"
 LOG_FILE="$USER_DIR/kfas_error.log"
 BG_FILTER_NODE="/proc/sys/walt/sched_bg_prio_filter"
+DAILY_SCHED_FLAG="/dev/.kfas_daily_sched"
+DAILY_MODE_FLAG="/dev/.kfas_daily_mode"
 
 mkdir -p "$USER_DIR"
 [ -f "$GAMES_CONF" ] || [ ! -f "$MODDIR/games.conf" ] || cp -af "$MODDIR/games.conf" "$GAMES_CONF"
@@ -16,6 +18,26 @@ read_node() {
     if [ -r "$KFAS_DIR/$1" ]; then
         cat "$KFAS_DIR/$1" 2>/dev/null
     fi
+}
+
+read_daily_sched_conf() {
+    _ds="1"
+    if [ -r "$TUNING_CONF" ]; then
+        _v=$(awk '$1 == "daily_sched" { v = $2 } END { print v }' "$TUNING_CONF" 2>/dev/null)
+        [ "$_v" = "0" ] && _ds="0"
+    fi
+    printf '%s' "$_ds"
+}
+
+read_daily_mode_conf() {
+    _dm="powersave"
+    if [ -r "$TUNING_CONF" ]; then
+        _v=$(awk '$1 == "daily_mode" { v = $2 } END { print v }' "$TUNING_CONF" 2>/dev/null)
+        case "$_v" in
+            powersave|balance|performance|fast) _dm="$_v" ;;
+        esac
+    fi
+    printf '%s' "$_dm"
 }
 
 persist_kv() {
@@ -66,6 +88,10 @@ snapshot)
     echo "probes=$(read_node probes)"
     echo "target=$(read_node target)"
     echo "bg_prio_filter=$(cat "$BG_FILTER_NODE" 2>/dev/null)"
+    echo "daily_sched=$(read_daily_sched_conf)"
+    echo "daily_mode=$(read_daily_mode_conf)"
+    echo "kernel_daily_sched=$([ -w /sys/kernel/kfas/daily_sched_enable ] && echo 1 || echo 0)"
+    echo "powerhint_mounted=$(dumpsys android.hardware.power.IPower/default 2>/dev/null | awk '/SurfaceFlingerCpus|CPULittleClusterHispeedFreq/{ok=1} END{exit !ok}' && echo 1 || echo 0)"
     echo "===STATUS==="
     read_node status
     echo "===THREADS==="
@@ -95,10 +121,68 @@ bg-filter)
     echo "$val"
     ;;
 
+daily-sched)
+    val="$1"
+    case "$val" in
+        0|1) ;;
+        *) echo "invalid daily-sched value (expected 0 or 1)" >&2; exit 1 ;;
+    esac
+    persist_kv "daily_sched" "$val"
+    printf '%s\n' "$val" > "$DAILY_SCHED_FLAG" 2>/dev/null || true
+    if [ "$val" = "1" ]; then
+        dm=$(read_daily_mode_conf)
+        printf '%s\n' "$dm" > "$DAILY_MODE_FLAG" 2>/dev/null || true
+        sh "$MODDIR/kfas_daily.sh" apply-base "$dm"
+    else
+        sh "$MODDIR/kfas_daily.sh" restore
+    fi
+    echo "$val"
+    ;;
+
+daily-mode)
+    val="$1"
+    case "$val" in
+        powersave|balance|performance|fast) ;;
+        *) echo "invalid daily-mode value" >&2; exit 1 ;;
+    esac
+    persist_kv "daily_mode" "$val"
+    printf '%s\n' "$val" > "$DAILY_MODE_FLAG" 2>/dev/null || true
+    if [ "$(read_daily_sched_conf)" = "1" ]; then
+        sh "$MODDIR/kfas_daily.sh" switch-mode "$val"
+    fi
+    echo "$val"
+    ;;
+
 set)
     key="$1"
     val="$2"
     case "$key" in
+        daily_sched)
+            case "$val" in
+                0|1) ;;
+                *) echo "invalid daily_sched value" >&2; exit 1 ;;
+            esac
+            persist_kv "daily_sched" "$val"
+            printf '%s\n' "$val" > "$DAILY_SCHED_FLAG" 2>/dev/null || true
+            if [ "$val" = "1" ]; then
+                dm=$(read_daily_mode_conf)
+                printf '%s\n' "$dm" > "$DAILY_MODE_FLAG" 2>/dev/null || true
+                sh "$MODDIR/kfas_daily.sh" apply-base "$dm"
+            else
+                sh "$MODDIR/kfas_daily.sh" restore
+            fi
+            ;;
+        daily_mode)
+            case "$val" in
+                powersave|balance|performance|fast) ;;
+                *) echo "invalid daily_mode value" >&2; exit 1 ;;
+            esac
+            persist_kv "daily_mode" "$val"
+            printf '%s\n' "$val" > "$DAILY_MODE_FLAG" 2>/dev/null || true
+            if [ "$(read_daily_sched_conf)" = "1" ]; then
+                sh "$MODDIR/kfas_daily.sh" switch-mode "$val"
+            fi
+            ;;
         daily_enable)
             if [ -w "$KFAS_DIR/daily_enable" ]; then
                 printf '%s\n' "$val" > "$KFAS_DIR/daily_enable" || exit 1
@@ -249,7 +333,7 @@ apply-saved)
     ;;
 
 *)
-    echo "usage: kfas_ctl.sh <snapshot|bg-filter|set|tune|reset-tuning|game-set|game-del|list-apps|resolve-probes|detach|restart-watcher|apply-saved>" >&2
+    echo "usage: kfas_ctl.sh <snapshot|bg-filter|daily-sched|daily-mode|set|tune|reset-tuning|game-set|game-del|list-apps|resolve-probes|detach|restart-watcher|apply-saved>" >&2
     exit 1
     ;;
 esac
