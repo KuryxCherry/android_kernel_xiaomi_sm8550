@@ -15,19 +15,19 @@ static void line_signal(void *data, int sig, struct task_struct *killer, struct 
 	if (!dst || !killer)
 		return;
 
-	if (line_is_frozen(dst) &&
-			(sig == SIGKILL
-			|| sig == SIGTERM
-			|| sig == SIGABRT
-			|| sig == SIGQUIT)) {
+	if (sig != SIGKILL && sig != SIGTERM && sig != SIGABRT && sig != SIGQUIT)
+		return;
+
+	if (likely(!line_is_frozen(dst)))
+		return;
+
 #ifdef DEBUG
-		pr_info("[Re-Kernel LKM] Process Signal! signal=%d\n", sig);
+	pr_info("[Re-Kernel LKM] Process Signal! signal=%d\n", sig);
 #endif
-		if (rekernel_netlink_ready()) {
-			char binder_kmsg[PACKET_SIZE];
-			int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Signal,signal=%d,killer_pid=%d,killer=%d,dst_pid=%d,dst=%d;", sig, task_tgid_nr(killer), task_uid(killer).val, task_tgid_nr(dst), task_uid(dst).val);
-			sendMessage(binder_kmsg, len);
-		}
+	if (rekernel_netlink_ready()) {
+		char binder_kmsg[PACKET_SIZE];
+		int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Signal,signal=%d,killer_pid=%d,killer=%d,dst_pid=%d,dst=%d;", sig, task_tgid_nr(killer), task_uid(killer).val, task_tgid_nr(dst), task_uid(dst).val);
+		sendMessage(binder_kmsg, len);
 	}
 }
 

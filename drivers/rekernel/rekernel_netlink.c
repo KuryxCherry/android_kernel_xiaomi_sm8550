@@ -40,7 +40,12 @@ static struct genl_family rekernel_genl_family;
 
 bool rekernel_netlink_ready(void)
 {
+#ifdef MODULE
 	return rekernel_genl_registered;
+#else
+	return rekernel_genl_registered &&
+	       genl_has_listeners(&rekernel_genl_family, &init_net, 0) > 0;
+#endif
 }
 
 /* user -> kernel: add a uid to the network monitor hashmap. */

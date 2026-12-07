@@ -38,18 +38,17 @@ static int __init start_rekernel(void)
 	}
 
 #ifdef CLEAN_UP_ASYNC_BINDER
-	if (register_binder_cleanup() != LINE_SUCCESS) {
-		pr_err("%s: Failed to hook binder async cleanup!\n", __func__);
-		goto unregister_netfilter_hook;
+	{
+		int cleanup_rc = register_binder_cleanup();
+		if (cleanup_rc != LINE_SUCCESS)
+			pr_warn("%s: Binder async cleanup unavailable (rc=%d), continuing without it\n",
+				__func__, cleanup_rc);
 	}
 #endif
 
 	pr_info("Re-Kernel hooked!\n");
 	return LINE_SUCCESS;
 
-#ifdef CLEAN_UP_ASYNC_BINDER
-unregister_netfilter_hook:
-#endif
 	unregister_netfilter();
 unregister_signal_hook:
 	unregister_signal();

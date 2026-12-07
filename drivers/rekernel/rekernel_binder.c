@@ -15,8 +15,11 @@
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/kprobes.h>
+#ifndef MODULE
 #include <linux/kallsyms.h>
+#endif
 #include <linux/hashtable.h>
+#include <linux/atomic.h>
 #include <linux/tracepoint.h>
 #include <linux/workqueue.h>
 #include <trace/hooks/binder.h>
@@ -36,6 +39,7 @@ static struct tracepoint *binder_alloc_buf_tp;
 static struct tracepoint *binder_write_done_tp;
 static DEFINE_HASHTABLE(binder_cleanup_pending, 6);
 static DEFINE_SPINLOCK(binder_cleanup_lock);
+static atomic_t binder_cleanup_pending_cnt = ATOMIC_INIT(0);
 
 struct binder_cleanup_work {
 	struct work_struct work;
@@ -114,12 +118,14 @@ static void line_binder_preset(void *data, struct hlist_head *hhead,
 static void line_binder_reply(void *data, struct binder_proc *target_proc, struct binder_proc *proc,
 	struct binder_thread *thread, struct binder_transaction_data *tr)
 {
-	if (target_proc
-		&& (NULL != target_proc->tsk)
-		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val <= MAX_SYSTEM_UID)
-		&& (proc->pid != target_proc->pid)
-		&& line_is_frozen(target_proc->tsk)) {
+	if (!target_proc || !target_proc->tsk || !proc || !proc->tsk)
+		return;
+
+	if (likely(!line_is_frozen(target_proc->tsk)))
+		return;
+
+	if (task_uid(target_proc->tsk).val <= MAX_SYSTEM_UID
+		&& proc->pid != target_proc->pid) {
 #ifdef DEBUG
 		pr_info("[Re-Kernel LKM] Sync Binder Reply! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
 #endif
@@ -158,56 +164,54 @@ static long line_copy_from_user_compatible(void *dst, const void __user *src, si
 static void line_binder_transaction(void *data, struct binder_proc *target_proc, struct binder_proc *proc,
 	struct binder_thread *thread, struct binder_transaction_data *tr)
 {
-	char buf_data[INTERFACETOKEN_BUFF_SIZE];
-	size_t buf_data_size;
-	char buf[INTERFACETOKEN_BUFF_SIZE] = {0};
-	int i = 0;
-	int j = 0;
+	if (!target_proc || !target_proc->tsk || !proc || !proc->tsk)
+		return;
 
-	if (!(tr->flags & TF_ONE_WAY) /* sync binder */
-		&& target_proc
-		&& (NULL != target_proc->tsk)
-		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val > MIN_USERAPP_UID)
-		&& (proc->pid != target_proc->pid)
-		&& line_is_frozen(target_proc->tsk)) {
+	if (likely(!line_is_frozen(target_proc->tsk)))
+		return;
+
+	if (task_uid(target_proc->tsk).val <= MIN_USERAPP_UID || proc->pid == target_proc->pid)
+		return;
+
+	if (!rekernel_netlink_ready())
+		return;
+
+	if (!(tr->flags & TF_ONE_WAY)) { /* sync binder */
+		char binder_kmsg[PACKET_SIZE];
+		int len;
 #ifdef DEBUG
 		pr_info("[Re-Kernel LKM] Sync Binder Transaction! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
 #endif
-		if (rekernel_netlink_ready()) {
-			char binder_kmsg[PACKET_SIZE];
-			int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=transaction,oneway=0,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, "SYNC_BINDER", -1);
-			sendMessage(binder_kmsg, len);
-		}
-	}
+		len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=transaction,oneway=0,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, "SYNC_BINDER", -1);
+		sendMessage(binder_kmsg, len);
+	} else { /* async binder */
+		char buf_data[INTERFACETOKEN_BUFF_SIZE];
+		char buf[INTERFACETOKEN_BUFF_SIZE];
+		size_t buf_data_size;
+		int i = 0;
 
-	if ((tr->flags & TF_ONE_WAY) /* async binder */
-		&& target_proc
-		&& (NULL != target_proc->tsk)
-		&& (NULL != proc->tsk)
-		&& (task_uid(target_proc->tsk).val > MIN_USERAPP_UID)
-		&& (proc->pid != target_proc->pid)
-		&& line_is_frozen(target_proc->tsk)) {
+		buf[0] = '\0';
 		buf_data_size = tr->data_size > INTERFACETOKEN_BUFF_SIZE ? INTERFACETOKEN_BUFF_SIZE : tr->data_size;
 		if (!line_copy_from_user_compatible(buf_data, (const void __user *)(uintptr_t)tr->data.ptr.buffer, buf_data_size)) {
+			char binder_kmsg[PACKET_SIZE];
+			int len;
+
 			if (buf_data_size > PARCEL_OFFSET) {
 				char *p = (char *)(buf_data) + PARCEL_OFFSET;
-				j = PARCEL_OFFSET + 1;
-				while (i < INTERFACETOKEN_BUFF_SIZE && j < buf_data_size && *p != '\0') {
+				size_t j = PARCEL_OFFSET + 1;
+
+				while (i < INTERFACETOKEN_BUFF_SIZE - 1 && j < buf_data_size && *p != '\0') {
 					buf[i++] = *p;
 					j += 2;
 					p += 2;
 				}
-				if (i == INTERFACETOKEN_BUFF_SIZE) buf[i-1] = '\0';
+				buf[i] = '\0';
 			}
 #ifdef DEBUG
 			pr_info("[Re-Kernel LKM] ASync Binder Transaction! from=%d | target=%d\n", task_uid(proc->tsk).val, task_uid(target_proc->tsk).val);
 #endif
-			if (rekernel_netlink_ready()) {
-				char binder_kmsg[PACKET_SIZE];
-				int len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=transaction,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, buf, tr->code);
-				sendMessage(binder_kmsg, len);
-			}
+			len = scnprintf(binder_kmsg, sizeof(binder_kmsg), "type=Binder,bindertype=transaction,oneway=1,from_pid=%d,from=%d,target_pid=%d,target=%d,rpc_name=%s,code=%d;", task_tgid_nr(proc->tsk), task_uid(proc->tsk).val, task_tgid_nr(target_proc->tsk), task_uid(target_proc->tsk).val, buf, tr->code);
+			sendMessage(binder_kmsg, len);
 		}
 	}
 }
@@ -405,6 +409,7 @@ static void line_binder_transaction_alloc_buf(void *data, struct binder_buffer *
 	spin_unlock(&proc->inner_lock);
 	spin_lock(&binder_cleanup_lock);
 	hash_add(binder_cleanup_pending, &cleanup->entry, (unsigned long)current);
+	atomic_inc(&binder_cleanup_pending_cnt);
 	spin_unlock(&binder_cleanup_lock);
 }
 
@@ -413,12 +418,16 @@ static void line_binder_write_done(void *data, int ret)
 	struct binder_cleanup_work *cleanup;
 	struct hlist_node *next;
 
+	if (likely(atomic_read(&binder_cleanup_pending_cnt) == 0))
+		return;
+
 	spin_lock(&binder_cleanup_lock);
 	hash_for_each_possible_safe(binder_cleanup_pending, cleanup, next, entry,
 		(unsigned long)current) {
 		if (cleanup->sender != current)
 			continue;
 		hash_del(&cleanup->entry);
+		atomic_dec(&binder_cleanup_pending_cnt);
 		/* A failing write can still have accepted earlier commands. */
 		cleanup->write_done = true;
 		queue_work(binder_cleanup_wq, &cleanup->work);
@@ -534,6 +543,8 @@ int __nocfi register_binder_cleanup(void) {
 	if (!binder_cleanup_wq)
 		return -ENOMEM;
 
+	atomic_set(&binder_cleanup_pending_cnt, 0);
+
 	/* Install the completion callback before collecting any allocations. */
 	rc = tracepoint_probe_register(binder_write_done_tp, line_binder_write_done, NULL);
 	if (rc != LINE_SUCCESS)
@@ -559,6 +570,9 @@ void unregister_binder_cleanup(void) {
 	struct hlist_node *next;
 	int bucket;
 
+	if (!binder_cleanup_wq)
+		return;
+
 	tracepoint_probe_unregister(binder_alloc_buf_tp, line_binder_transaction_alloc_buf, NULL);
 	tracepoint_synchronize_unregister();
 	tracepoint_probe_unregister(binder_write_done_tp, line_binder_write_done, NULL);
@@ -568,6 +582,7 @@ void unregister_binder_cleanup(void) {
 		hash_del(&cleanup->entry);
 		queue_work(binder_cleanup_wq, &cleanup->work);
 	}
+	atomic_set(&binder_cleanup_pending_cnt, 0);
 	destroy_workqueue(binder_cleanup_wq);
 	binder_cleanup_wq = NULL;
 }

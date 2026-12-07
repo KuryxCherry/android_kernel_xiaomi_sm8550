@@ -11,6 +11,7 @@
 #include <linux/netfilter_ipv4.h>
 #include <linux/netfilter_ipv6.h>
 #include <linux/hashtable.h>
+#include <linux/atomic.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/rculist.h>
@@ -31,6 +32,7 @@ struct uid_info {
 };
 
 static DEFINE_MUTEX(rekernel_net_uid_mutex);
+static atomic_t rekernel_net_uid_count = ATOMIC_INIT(0);
 
 static bool net_uid_monitored(uid_t uid)
 {
@@ -52,6 +54,7 @@ void net_uid_add(uid_t uid)
 		if (entry) {
 			entry->uid = uid;
 			hash_add_rcu(rekernel_net_uid_map, &entry->hnode, uid);
+			atomic_inc_return(&rekernel_net_uid_count);
 		}
 	}
 	mutex_unlock(&rekernel_net_uid_mutex);
@@ -66,6 +69,7 @@ void net_uid_del(uid_t uid)
 	hash_for_each_possible(rekernel_net_uid_map, entry, hnode, uid) {
 		if (entry->uid == uid) {
 			hash_del_rcu(&entry->hnode);
+			atomic_dec(&rekernel_net_uid_count);
 			kfree_rcu(entry, rcu);
 			break;
 		}
@@ -93,6 +97,9 @@ static unsigned int rekernel_pkg_ipv4_ipv6_in(void *priv, struct sk_buff *socket
   struct tcphdr *th;
   int data_len = 0;
   bool monitored;
+
+  if (likely(atomic_read(&rekernel_net_uid_count) == 0))
+   return NF_ACCEPT;
 
   if (!socket_buffer || !socket_buffer->len || !state)
    return NF_ACCEPT;
@@ -222,6 +229,7 @@ void unregister_netfilter(void)
 		hash_del(&entry->hnode);
 		kfree(entry);
 	}
+	atomic_set(&rekernel_net_uid_count, 0);
 }
 
 int register_netfilter(void)
@@ -230,6 +238,7 @@ int register_netfilter(void)
 	struct net *net = NULL;
 
 	hash_init(rekernel_net_uid_map);
+	atomic_set(&rekernel_net_uid_count, 0);
 
 	rtnl_lock();
 	for_each_net(net) {
