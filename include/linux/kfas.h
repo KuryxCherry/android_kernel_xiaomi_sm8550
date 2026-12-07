@@ -15,6 +15,11 @@ struct kfas_walt_ops {
 				  bool mvp, int boost, u64 boost_period_ns);
 	void (*clear_task_placement)(struct task_struct *p);
 	u32 (*get_task_demand_scaled)(struct task_struct *p);
+	int (*set_sched_boost)(int type);
+	int (*set_cluster_gov_params)(unsigned int cpu, unsigned int up_us,
+				      unsigned int down_us,
+				      unsigned int hispeed_freq,
+				      int rtg_boost_freq);
 };
 
 struct kfas_dcvs_ops {

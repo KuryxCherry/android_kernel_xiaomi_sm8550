@@ -628,6 +628,81 @@ static ssize_t threads_show(struct kobject *kobj, struct kobj_attribute *attr,
 	return kfas_place_format_threads(buf, PAGE_SIZE);
 }
 
+static ssize_t daily_sched_enable_show(struct kobject *kobj,
+				       struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 READ_ONCE(g_kfas.daily_sched_enable) ? 1 : 0);
+}
+
+static ssize_t daily_sched_enable_store(struct kobject *kobj,
+					struct kobj_attribute *attr,
+					const char *buf, size_t count)
+{
+	bool val;
+	int ret;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	mutex_lock(&g_kfas.session_mutex);
+	ret = kfas_touch_set_enable_locked(val);
+	mutex_unlock(&g_kfas.session_mutex);
+	return ret ? ret : (ssize_t)count;
+}
+
+static ssize_t daily_sched_mode_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	enum kfas_mode m;
+
+	mutex_lock(&g_kfas.touch_mutex);
+	m = g_kfas.daily_sched_mode;
+	mutex_unlock(&g_kfas.touch_mutex);
+	return scnprintf(buf, PAGE_SIZE, "%s\n", kfas_mode_name(m));
+}
+
+static ssize_t daily_sched_mode_store(struct kobject *kobj,
+				      struct kobj_attribute *attr,
+				      const char *buf, size_t count)
+{
+	enum kfas_mode m;
+	int ret;
+
+	if (kfas_parse_mode(buf, &m))
+		return -EINVAL;
+
+	ret = kfas_touch_set_mode(m);
+	return ret ? ret : (ssize_t)count;
+}
+
+static ssize_t daily_sched_hold_ms_show(struct kobject *kobj,
+					struct kobj_attribute *attr, char *buf)
+{
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(g_kfas.daily_sched_hold_ms));
+}
+
+static ssize_t daily_sched_hold_ms_store(struct kobject *kobj,
+					 struct kobj_attribute *attr,
+					 const char *buf, size_t count)
+{
+	u32 val;
+	int ret;
+
+	if (kstrtou32(buf, 10, &val) || val < 200 || val > 5000)
+		return -EINVAL;
+
+	ret = kfas_touch_set_hold_ms(val);
+	return ret ? ret : (ssize_t)count;
+}
+
+static ssize_t daily_sched_status_show(struct kobject *kobj,
+				       struct kobj_attribute *attr, char *buf)
+{
+	return kfas_touch_format_status(buf, PAGE_SIZE);
+}
+
 static struct kobj_attribute kfas_attr_enable = __ATTR_RW(enable);
 static struct kobj_attribute kfas_attr_mode = __ATTR_RW(mode);
 static struct kobj_attribute kfas_attr_target = __ATTR_RW(target);
@@ -644,6 +719,14 @@ static struct kobj_attribute kfas_attr_vip_comms = __ATTR_RW(vip_comms);
 static struct kobj_attribute kfas_attr_tuning = __ATTR_RW(tuning);
 static struct kobj_attribute kfas_attr_status = __ATTR_RO(status);
 static struct kobj_attribute kfas_attr_threads = __ATTR_RO(threads);
+static struct kobj_attribute kfas_attr_daily_sched_enable =
+	__ATTR_RW(daily_sched_enable);
+static struct kobj_attribute kfas_attr_daily_sched_mode =
+	__ATTR_RW(daily_sched_mode);
+static struct kobj_attribute kfas_attr_daily_sched_hold_ms =
+	__ATTR_RW(daily_sched_hold_ms);
+static struct kobj_attribute kfas_attr_daily_sched_status =
+	__ATTR_RO(daily_sched_status);
 
 static struct attribute *kfas_attrs[] = {
 	&kfas_attr_enable.attr,
@@ -660,6 +743,10 @@ static struct attribute *kfas_attrs[] = {
 	&kfas_attr_tuning.attr,
 	&kfas_attr_status.attr,
 	&kfas_attr_threads.attr,
+	&kfas_attr_daily_sched_enable.attr,
+	&kfas_attr_daily_sched_mode.attr,
+	&kfas_attr_daily_sched_hold_ms.attr,
+	&kfas_attr_daily_sched_status.attr,
 	NULL,
 };
 

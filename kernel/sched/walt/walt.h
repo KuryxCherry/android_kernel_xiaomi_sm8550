@@ -421,6 +421,11 @@ static inline void waltgov_run_callback(struct rq *rq, unsigned int flags)
 extern unsigned long cpu_util_freq_walt(int cpu, struct walt_cpu_load *walt_load,
 		unsigned int *reason);
 int waltgov_register(void);
+#if IS_ENABLED(CONFIG_KFAS)
+int waltgov_set_kfas_params(unsigned int cpu, unsigned int up_us,
+			    unsigned int down_us, unsigned int hispeed_freq,
+			    int rtg_boost_freq);
+#endif
 
 extern void walt_lb_init(void);
 extern unsigned int walt_rotation_enabled;

@@ -354,10 +354,13 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 	if (g_kfas.session_active)
 		kfas_session_stop_locked();
 
+	kfas_touch_suspend_for_game();
+
 	mutex_lock(&g_kfas.ctrl_mutex);
 	ret = kfas_freq_ensure_init_locked();
 	if (ret) {
 		mutex_unlock(&g_kfas.ctrl_mutex);
+		kfas_touch_resume_from_game();
 		put_task_struct(leader);
 		return ret;
 	}
@@ -392,6 +395,7 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 		kfas_place_session_stop_locked();
 		kfas_freq_release_limits_locked();
 		mutex_unlock(&g_kfas.ctrl_mutex);
+		kfas_touch_resume_from_game();
 		return ret;
 	}
 
@@ -432,6 +436,8 @@ void kfas_session_stop_locked(void)
 	g_kfas.cur_fps_x10 = 0;
 	g_kfas.last_bn = KFAS_BN_OK;
 	mutex_unlock(&g_kfas.ctrl_mutex);
+
+	kfas_touch_resume_from_game();
 }
 
 static int __init kfas_init(void)
@@ -468,6 +474,7 @@ static int __init kfas_init(void)
 	kfas_gpu_init();
 	kfas_place_init();
 	kfas_daily_init();
+	kfas_touch_init();
 
 	ret = register_trace_sched_process_exit(kfas_tp_process_exit, NULL);
 	if (ret)
@@ -478,6 +485,7 @@ static int __init kfas_init(void)
 	if (ret) {
 		pr_err("kfas: sysfs init failed: %d\n", ret);
 		unregister_trace_sched_process_exit(kfas_tp_process_exit, NULL);
+		kfas_touch_exit();
 		kfas_gpu_exit();
 		destroy_workqueue(g_kfas.wq);
 		return ret;

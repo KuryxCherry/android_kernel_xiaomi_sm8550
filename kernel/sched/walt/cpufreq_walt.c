@@ -1169,3 +1169,53 @@ int waltgov_register(void)
 {
 	return cpufreq_register_governor(&walt_gov);
 }
+
+#if IS_ENABLED(CONFIG_KFAS)
+int waltgov_set_kfas_params(unsigned int cpu, unsigned int up_us,
+			    unsigned int down_us, unsigned int hispeed_freq,
+			    int rtg_boost_freq)
+{
+	struct cpufreq_policy *policy;
+	struct waltgov_policy *wg_policy;
+	struct waltgov_tunables *tunables;
+	unsigned long flags;
+	bool valid = false;
+
+	policy = cpufreq_cpu_get(cpu);
+	if (!policy)
+		return -ENODEV;
+
+	down_read(&policy->rwsem);
+	if (policy->governor == &walt_gov && policy->governor_data) {
+		wg_policy = policy->governor_data;
+		tunables = wg_policy->tunables;
+		if (tunables) {
+			valid = true;
+			tunables->up_rate_limit_us = up_us;
+			tunables->down_rate_limit_us = down_us;
+			wg_policy->up_rate_delay_ns =
+				(u64)up_us * NSEC_PER_USEC;
+			wg_policy->down_rate_delay_ns =
+				(u64)down_us * NSEC_PER_USEC;
+			update_min_rate_limit_ns(wg_policy);
+
+			raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+			tunables->hispeed_freq = hispeed_freq;
+			wg_policy->hispeed_util =
+				target_util(wg_policy, tunables->hispeed_freq);
+			if (rtg_boost_freq >= 0) {
+				tunables->rtg_boost_freq =
+					(unsigned int)rtg_boost_freq;
+				wg_policy->rtg_boost_util =
+					target_util(wg_policy,
+						    tunables->rtg_boost_freq);
+			}
+			raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
+		}
+	}
+	up_read(&policy->rwsem);
+	cpufreq_cpu_put(policy);
+
+	return valid ? 0 : -ENODATA;
+}
+#endif

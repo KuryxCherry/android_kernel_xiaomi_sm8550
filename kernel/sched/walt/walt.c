@@ -5205,11 +5205,34 @@ static u32 kfas_walt_get_task_demand_scaled(struct task_struct *p)
 	return READ_ONCE(wts->demand_scaled);
 }
 
+static int kfas_walt_set_sched_boost(int type)
+{
+	if (unlikely(walt_disabled))
+		return -EAGAIN;
+
+	return sched_set_boost(type);
+}
+
+static int kfas_walt_set_cluster_gov_params(unsigned int cpu,
+					    unsigned int up_us,
+					    unsigned int down_us,
+					    unsigned int hispeed_freq,
+					    int rtg_boost_freq)
+{
+	if (unlikely(walt_disabled))
+		return -EAGAIN;
+
+	return waltgov_set_kfas_params(cpu, up_us, down_us, hispeed_freq,
+				       rtg_boost_freq);
+}
+
 static const struct kfas_walt_ops walt_kfas_ops = {
 	.set_core_ctl_boost = kfas_walt_set_core_ctl_boost,
 	.set_task_placement = kfas_walt_set_task_placement,
 	.clear_task_placement = kfas_walt_clear_task_placement,
 	.get_task_demand_scaled = kfas_walt_get_task_demand_scaled,
+	.set_sched_boost = kfas_walt_set_sched_boost,
+	.set_cluster_gov_params = kfas_walt_set_cluster_gov_params,
 };
 #endif
 

@@ -25,7 +25,7 @@
 #include <linux/uprobes.h>
 #include <linux/workqueue.h>
 
-#define KFAS_VERSION		"1.3.4"
+#define KFAS_VERSION		"1.4.0"
 
 #define KFAS_MAX_CLUSTERS	4
 #define KFAS_MAX_OPPS		64
@@ -129,6 +129,24 @@ struct kfas_cluster {
 	struct freq_qos_request max_req;
 	struct freq_qos_request min_req;
 	bool qos_ready;
+	unsigned int daily_max_khz;
+	unsigned int daily_min_khz;
+	struct freq_qos_request daily_max_req;
+	struct freq_qos_request daily_min_req;
+	bool daily_qos_ready;
+};
+
+struct kfas_daily_profile {
+	unsigned int max_khz[3];
+	unsigned int min_act_khz[3];
+	unsigned int hi_act_khz[3];
+	unsigned int hi_idle_khz[3];
+	int rtg_khz[3];
+	unsigned int act_up_us;
+	unsigned int act_down_us;
+	unsigned int idle_up_us;
+	unsigned int idle_down_us;
+	int touch_boost;
 };
 
 struct kfas_gpu_snap {
@@ -175,20 +193,25 @@ struct kfas_topo {
 
 /*
  * Lock ordering (strictly enforced to prevent deadlock):
+ *   session_mutex -> ctrl_mutex -> touch_mutex -> touch_lock
  *   session_mutex -> ctrl_mutex -> (frame_lock | dq_lock | wake_lock | gpu_lock)
  * Spinlocks are NEVER held across sleeping calls (uprobe/freq_qos/sched_setattr).
  */
 struct kfas_state {
 	struct mutex session_mutex;
 	struct mutex ctrl_mutex;
+	struct mutex touch_mutex;
+	raw_spinlock_t touch_lock;
 	struct workqueue_struct *wq;
 	struct work_struct frame_work;
 	struct work_struct pre_rescue_work;
 	struct work_struct rescue_work;
 	struct work_struct exit_work;
+	struct work_struct touch_work;
 	struct delayed_work idle_work;
 	struct delayed_work place_work;
 	struct delayed_work daily_work;
+	struct delayed_work touch_release_work;
 	struct hrtimer pre_rescue_timer;
 	struct hrtimer rescue_timer;
 
@@ -310,6 +333,20 @@ struct kfas_state {
 	struct kfas_managed_tid daily_managed[KFAS_DAILY_MAX_MANAGED];
 	u32 nr_daily_managed;
 
+	/* Built-in kernel touch-driven daily scheduler */
+	bool daily_sched_enable;
+	enum kfas_mode daily_sched_mode;
+	u32 daily_sched_hold_ms;
+	struct kfas_daily_profile daily_profiles[KFAS_MODE_COUNT];
+	bool touch_suspended;
+	bool touch_active;
+	bool touch_finger_down;
+	int touch_held_boost;
+	u64 touch_last_event_ns;
+	u64 touch_last_kick_ns;
+	u64 touch_activations;
+	atomic_t touch_input_devs;
+
 	/* GPU devfreq telemetry (protected by gpu_lock) */
 	raw_spinlock_t gpu_lock;
 	struct kfas_gpu_snap gpu;
@@ -369,6 +406,16 @@ int kfas_daily_start_locked(pid_t pid);
 void kfas_daily_stop_locked(void);
 void kfas_daily_work_fn(struct work_struct *work);
 ssize_t kfas_daily_format_threads(char *buf, size_t size);
+
+/* kfas_touch.c */
+void kfas_touch_init(void);
+void kfas_touch_exit(void);
+int kfas_touch_set_enable_locked(bool val);
+int kfas_touch_set_mode(enum kfas_mode mode);
+int kfas_touch_set_hold_ms(u32 hold_ms);
+void kfas_touch_suspend_for_game(void);
+void kfas_touch_resume_from_game(void);
+ssize_t kfas_touch_format_status(char *buf, size_t size);
 
 /* kfas_gpu.c */
 void kfas_gpu_init(void);

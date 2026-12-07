@@ -204,7 +204,7 @@ int kfas_freq_ensure_init_locked(void)
 	int cpu;
 	u32 i;
 
-	if (g_kfas.freq_inited)
+	if (smp_load_acquire(&g_kfas.freq_inited))
 		return 0;
 
 	g_kfas.nr_clusters = 0;
@@ -264,6 +264,8 @@ int kfas_freq_ensure_init_locked(void)
 		kfas_cluster_init_em(cl);
 		cl->cur_max_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
 		cl->cur_min_khz = FREQ_QOS_MIN_DEFAULT_VALUE;
+		cl->daily_max_khz = FREQ_QOS_MAX_DEFAULT_VALUE;
+		cl->daily_min_khz = FREQ_QOS_MIN_DEFAULT_VALUE;
 
 		cpufreq_cpu_put(policy);
 		g_kfas.nr_clusters++;
@@ -280,7 +282,7 @@ int kfas_freq_ensure_init_locked(void)
 	for (i = 0; i < g_kfas.nr_clusters; i++) {
 		struct kfas_cluster *cl = &g_kfas.clusters[i];
 		struct cpufreq_policy *policy = cpufreq_cpu_get(cl->policy_cpu);
-		int r1, r2;
+		int r1, r2, d1, d2;
 
 		if (!policy)
 			continue;
@@ -289,6 +291,14 @@ int kfas_freq_ensure_init_locked(void)
 					  FREQ_QOS_MAX,
 					  FREQ_QOS_MAX_DEFAULT_VALUE);
 		r2 = freq_qos_add_request(&policy->constraints, &cl->min_req,
+					  FREQ_QOS_MIN,
+					  FREQ_QOS_MIN_DEFAULT_VALUE);
+		d1 = freq_qos_add_request(&policy->constraints,
+					  &cl->daily_max_req,
+					  FREQ_QOS_MAX,
+					  FREQ_QOS_MAX_DEFAULT_VALUE);
+		d2 = freq_qos_add_request(&policy->constraints,
+					  &cl->daily_min_req,
 					  FREQ_QOS_MIN,
 					  FREQ_QOS_MIN_DEFAULT_VALUE);
 		cpufreq_cpu_put(policy);
@@ -308,11 +318,22 @@ int kfas_freq_ensure_init_locked(void)
 			pr_warn("kfas: cluster[%u] FreqQoS add failed (%d/%d)\n",
 				i, r1, r2);
 		}
+
+		if (d1 >= 0 && d2 >= 0) {
+			cl->daily_qos_ready = true;
+		} else {
+			if (d1 >= 0)
+				freq_qos_remove_request(&cl->daily_max_req);
+			if (d2 >= 0)
+				freq_qos_remove_request(&cl->daily_min_req);
+			pr_warn("kfas: cluster[%u] daily FreqQoS add failed (%d/%d)\n",
+				i, d1, d2);
+		}
 	}
 
 	kfas_init_thermal_zone_locked();
 	kfas_dcvs_ensure_limits_locked();
-	g_kfas.freq_inited = true;
+	smp_store_release(&g_kfas.freq_inited, true);
 	return 0;
 }
 
