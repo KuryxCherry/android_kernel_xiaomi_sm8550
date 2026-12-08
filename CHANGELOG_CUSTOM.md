@@ -23,12 +23,22 @@
 | **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；EROFS `z_erofs_pcluster_readmore()` 越界扫描修复；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/erofs/zdata.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
 | **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复）；下调小核 `DEFAULT_SILVER_RTG_BOOST_FREQ` 至 `787.2 MHz`、默认开启 `sched_conservative_pl=1` 并在 WALT 下锁定开机命令行 PELT 为 `1x`；保留原生同步 Binder `RTG<->RT` / `KFAS` MVP 继承并补齐空闲归还清理；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair,pelt}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
 | **游戏控帧与日用触控调度（KFAS）** | 内置 **KFAS v1.4.0**（Kernel Frame-Aware Scheduler）：游戏态默认对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS`、线程分层放核与高通 L3/DDR 总线 DCVS；日用态内置 `kfas_touch.c` 四档触控调度状态机（`powersave` / `balance` / `performance` / `fast`，开机默认 `daily_sched_enable=0` 关闭），通过内核 `input_handler` 监听触屏按下/移动/抬起及保持定时器直接切换独立 `daily_max_req`/`daily_min_req`、WALT `up/down_rate_limit_us`/`hispeed_freq` 与引用计数 `sched_boost`，进出游戏自动原子挂起与恢复日用策略；保留 `daily_enable` 开机强制归零 | `drivers/kfas/`、`include/linux/kfas.h`、`kernel/sched/walt/{walt,cpufreq_walt}.c`、`kfas_module/`（`v1.6.0`）、`CONFIG_KFAS=y` |
-| **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink，已合入写完成无锁计数快路径、Binder 事务快速退出与栈清零下沉、Netfilter 空名单零开销直放行、GENL 监听者门控、异步清理降级容错） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
+| **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink，已合入写完成无锁计数快路径、Binder 事务快速退出与栈清零下沉、Netfilter 空名单零开销直放行、GENL 监听者门控、异步清理降级容错，以及异步 Binder 清理运行时开关、状态查询与主动清理命令） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
 
 ---
 
 ## 二、详细变更日志（按时间倒序）
+
+### 2026-12-08
+
+- **`36ef84c0d4`** — `drivers: rekernel: add async binder cleanup runtime control and active flush (sync KuryxCherry/Re-Kernel@b6e38b9d7d)`
+  - **改动文件**：`drivers/rekernel/rekernel.h`、`drivers/rekernel/rekernel_internal.h`、`drivers/rekernel/rekernel_binder.c`、`drivers/rekernel/rekernel_netlink.c`
+  - **内容**：同步个人 fork [`KuryxCherry/Re-Kernel@b6e38b9d7d`](https://github.com/KuryxCherry/Re-Kernel/commit/b6e38b9d7d)（基于上游 `Sakion-Team/Re-Kernel`）的异步 Binder 缓存运行时控制与主动清理扩展：
+    - `rekernel.h`：保持 Generic Netlink 命令 1 到 4 向后兼容，新增 `REKERNEL_C_SET_ASYNC_CLEANUP`（5）、`REKERNEL_C_GET_ASYNC_STATUS`（6）、`REKERNEL_C_FLUSH_ASYNC_BINDER`（7）与属性 `REKERNEL_A_ENABLE`（4）；
+    - `rekernel_binder.c`：为 `CLEAN_UP_ASYNC_BINDER` 增加无锁原子开关 `binder_cleanup_enabled`、可用标记与累计清理计数；新增 `__nocfi` 标注的 `rekernel_async_cleanup_flush()`，按 `binder_procs_lock -> tmp_ref` 与红黑树游标 `spin_trylock` 顺序安全扫描冻结目标进程 `async_todo`，在锁外释放被覆盖的零偏移 `TF_UPDATE_TXN` 事务；
+    - `rekernel_netlink.c`：接入上述三条 Generic Netlink 单播应答处理函数，并对修改开关与主动清理命令校验调用方 `UID <= MAX_SYSTEM_UID`。
+  - **回退**：`git revert 36ef84c0d4`。
 
 ### 2026-12-07
 
