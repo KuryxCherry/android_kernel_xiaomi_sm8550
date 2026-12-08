@@ -51,6 +51,9 @@ enum rekernel_genl_cmd {
 	REKERNEL_C_ADD_MONITOR_NET,      /* user -> kernel, add uid (carries REKERNEL_A_UID) */
 	REKERNEL_C_DEL_MONITOR_NET,  /* user -> kernel, remove uid (carries REKERNEL_A_UID) */
 	REKERNEL_C_GET_VERSION,      /* user -> kernel, query version; kernel replies unicast with REKERNEL_A_MSG */
+	REKERNEL_C_SET_ASYNC_CLEANUP, /* user -> kernel, toggle CLEAN_UP_ASYNC_BINDER (REKERNEL_A_ENABLE); replies REKERNEL_A_MSG */
+	REKERNEL_C_GET_ASYNC_STATUS,  /* user -> kernel, query async cleanup status/stats; replies REKERNEL_A_MSG */
+	REKERNEL_C_FLUSH_ASYNC_BINDER, /* user -> kernel, actively prune superseded TF_UPDATE_TXN (optional REKERNEL_A_UID/PID); replies REKERNEL_A_MSG */
 	__REKERNEL_C_MAX,
 };
 #define REKERNEL_C_MAX (__REKERNEL_C_MAX - 1)
@@ -61,6 +64,7 @@ enum rekernel_genl_attr {
 	REKERNEL_A_MSG,   /* string: event payload in the legacy "key=value,...;" format */
 	REKERNEL_A_UID,   /* u32: uid to monitor for MONITOR_NET */
 	REKERNEL_A_PID,   /* u32: pid */
+	REKERNEL_A_ENABLE, /* u32: 0=disable, non-zero=enable */
 	__REKERNEL_A_MAX,
 };
 #define REKERNEL_A_MAX (__REKERNEL_A_MAX - 1)

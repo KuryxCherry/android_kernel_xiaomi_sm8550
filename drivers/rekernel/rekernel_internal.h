@@ -66,6 +66,14 @@ void rekernel_netlink_stop(void);
 void net_uid_add(uid_t uid);
 void net_uid_del(uid_t uid);
 
+/* ---- binder async cleanup runtime control (rekernel_binder.c) ---- */
+bool rekernel_async_cleanup_is_available(void);
+bool rekernel_async_cleanup_is_enabled(void);
+int rekernel_async_cleanup_set_enabled(bool enable);
+s64 rekernel_async_cleanup_freed_count(void);
+int rekernel_async_cleanup_flush(bool filter_uid, uid_t target_uid,
+				 bool filter_pid, pid_t target_pid);
+
 /* ---- hook (un)registration ---- */
 int register_binder(void);
 void unregister_binder(void);

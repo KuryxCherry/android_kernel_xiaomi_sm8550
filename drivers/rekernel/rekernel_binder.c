@@ -20,6 +20,8 @@
 #endif
 #include <linux/hashtable.h>
 #include <linux/atomic.h>
+#include <linux/mutex.h>
+#include <linux/rbtree.h>
 #include <linux/tracepoint.h>
 #include <linux/workqueue.h>
 #include <trace/hooks/binder.h>
@@ -40,6 +42,9 @@ static struct tracepoint *binder_write_done_tp;
 static DEFINE_HASHTABLE(binder_cleanup_pending, 6);
 static DEFINE_SPINLOCK(binder_cleanup_lock);
 static atomic_t binder_cleanup_pending_cnt = ATOMIC_INIT(0);
+static atomic_t binder_cleanup_available = ATOMIC_INIT(0);
+static atomic_t binder_cleanup_enabled = ATOMIC_INIT(1);
+static atomic64_t binder_cleanup_freed_cnt = ATOMIC64_INIT(0);
 
 struct binder_cleanup_work {
 	struct work_struct work;
@@ -282,7 +287,7 @@ static void __nocfi binder_cleanup_worker(struct work_struct *work)
 	struct binder_work *w, *next;
 	LIST_HEAD(outdated);
 
-	if (!cleanup->write_done)
+	if (!cleanup->write_done || !atomic_read(&binder_cleanup_enabled))
 		goto out;
 
 	for (;;) {
@@ -366,6 +371,7 @@ unlock_proc:
 		re_kernel_alloc_free_buf(&proc->alloc, t->buffer);
 		kfree(t);
 		atomic_inc(&re_kernel_stats->obj_deleted[BINDER_STAT_TRANSACTION]);
+		atomic64_inc(&binder_cleanup_freed_cnt);
 	}
 out:
 	binder_cleanup_put_proc(proc);
@@ -378,6 +384,9 @@ static void line_binder_transaction_alloc_buf(void *data, struct binder_buffer *
 	struct binder_node *node = buffer->target_node;
 	struct binder_proc *proc;
 	struct binder_cleanup_work *cleanup;
+
+	if (unlikely(!atomic_read(&binder_cleanup_enabled)))
+		return;
 
 	if (!t || !node || !t->to_proc || buffer->offsets_size != 0 ||
 	    (t->flags & (TF_ONE_WAY | REKERNEL_TF_UPDATE_TXN)) !=
@@ -441,6 +450,233 @@ static void binder_cleanup_find_tracepoints(struct tracepoint *tp, void *data)
 		binder_alloc_buf_tp = tp;
 	else if (!strcmp(tp->name, "binder_write_done"))
 		binder_write_done_tp = tp;
+}
+
+static struct binder_node *binder_cleanup_next_node_ilocked(struct binder_proc *proc,
+							    bool has_cursor,
+							    binder_uintptr_t cursor_ptr)
+{
+	struct rb_node *rb;
+	struct binder_node *best = NULL;
+
+	if (!has_cursor) {
+		rb = rb_first(&proc->nodes);
+		return rb ? rb_entry(rb, struct binder_node, rb_node) : NULL;
+	}
+
+	rb = proc->nodes.rb_node;
+	while (rb) {
+		struct binder_node *node = rb_entry(rb, struct binder_node, rb_node);
+
+		if (node->ptr > cursor_ptr) {
+			best = node;
+			rb = rb->rb_left;
+		} else {
+			rb = rb->rb_right;
+		}
+	}
+	return best;
+}
+
+static int __nocfi binder_cleanup_flush_proc(struct binder_proc *proc)
+{
+	bool has_cursor = false;
+	binder_uintptr_t cursor_ptr = 0;
+	int total_freed = 0;
+	int retries = 0;
+
+	for (;;) {
+		struct binder_node *node;
+		struct binder_work *w, *next;
+		LIST_HEAD(outdated);
+
+		spin_lock(&proc->inner_lock);
+		if (proc->is_dead || proc->is_frozen || !proc->tsk || !line_is_frozen(proc->tsk)) {
+			spin_unlock(&proc->inner_lock);
+			break;
+		}
+
+		node = binder_cleanup_next_node_ilocked(proc, has_cursor, cursor_ptr);
+		if (!node) {
+			spin_unlock(&proc->inner_lock);
+			break;
+		}
+
+		if (!spin_trylock(&node->lock)) {
+			spin_unlock(&proc->inner_lock);
+			if (++retries > 64)
+				break;
+			cond_resched();
+			continue;
+		}
+
+		retries = 0;
+		cursor_ptr = node->ptr;
+		has_cursor = true;
+
+		list_for_each_entry_safe(w, next, &node->async_todo, entry) {
+			struct binder_transaction *t;
+			struct list_head *pos;
+			bool superseded = false;
+
+			if (w->type != BINDER_WORK_TRANSACTION)
+				continue;
+			t = container_of(w, struct binder_transaction, work);
+			if (!t->buffer || !t->buffer->target_node || !t->to_proc ||
+			    t->buffer->offsets_size != 0 ||
+			    (t->flags & (TF_ONE_WAY | REKERNEL_TF_UPDATE_TXN)) !=
+			    (TF_ONE_WAY | REKERNEL_TF_UPDATE_TXN))
+				continue;
+
+			for (pos = w->entry.next; pos != &node->async_todo; pos = pos->next) {
+				struct binder_work *sw = list_entry(pos, struct binder_work, entry);
+				struct binder_transaction *later;
+
+				if (sw->type != BINDER_WORK_TRANSACTION)
+					continue;
+				later = container_of(sw, struct binder_transaction, work);
+				if (binder_can_update_transaction(t, later)) {
+					superseded = true;
+					break;
+				}
+			}
+
+			if (!superseded)
+				continue;
+			if (proc->outstanding_txns <= 0 || node->local_strong_refs <= 1)
+				break;
+
+			node->local_strong_refs--;
+			t->buffer->target_node = NULL;
+			t->buffer->transaction = NULL;
+			list_move_tail(&w->entry, &outdated);
+			proc->outstanding_txns--;
+#ifdef DEBUG
+			pr_info("[Re-Kernel LKM] active flush outdated txn %d (pid=%d)\n",
+				t->debug_id, proc->pid);
+#endif
+		}
+
+		spin_unlock(&node->lock);
+		spin_unlock(&proc->inner_lock);
+
+		list_for_each_entry_safe(w, next, &outdated, entry) {
+			struct binder_transaction *t = container_of(w, struct binder_transaction, work);
+
+			list_del_init(&w->entry);
+			re_kernel_alloc_free_buf(&proc->alloc, t->buffer);
+			kfree(t);
+			atomic_inc(&re_kernel_stats->obj_deleted[BINDER_STAT_TRANSACTION]);
+			total_freed++;
+		}
+	}
+
+	if (total_freed > 0)
+		atomic64_add(total_freed, &binder_cleanup_freed_cnt);
+
+	return total_freed;
+}
+
+#define REKERNEL_FLUSH_MAX_PROCS 256
+
+bool rekernel_async_cleanup_is_available(void)
+{
+	return atomic_read(&binder_cleanup_available) != 0;
+}
+
+bool rekernel_async_cleanup_is_enabled(void)
+{
+	return atomic_read(&binder_cleanup_available) != 0 &&
+	       atomic_read(&binder_cleanup_enabled) != 0;
+}
+
+int rekernel_async_cleanup_set_enabled(bool enable)
+{
+	if (!atomic_read(&binder_cleanup_available))
+		return -EOPNOTSUPP;
+	atomic_set(&binder_cleanup_enabled, enable ? 1 : 0);
+	return 0;
+}
+
+s64 rekernel_async_cleanup_freed_count(void)
+{
+	return atomic64_read(&binder_cleanup_freed_cnt);
+}
+
+int __nocfi rekernel_async_cleanup_flush(bool filter_uid, uid_t target_uid,
+					 bool filter_pid, pid_t target_pid)
+{
+	struct binder_proc **targets;
+	struct binder_proc *proc;
+	int count = 0, i, total_freed = 0;
+
+	if (!atomic_read(&binder_cleanup_available))
+		return -EOPNOTSUPP;
+	if (!binder_procs || !binder_procs_lock)
+		return -EAGAIN;
+
+	targets = kcalloc(REKERNEL_FLUSH_MAX_PROCS, sizeof(*targets), GFP_KERNEL);
+	if (!targets)
+		return -ENOMEM;
+
+	mutex_lock(binder_procs_lock);
+	hlist_for_each_entry(proc, binder_procs, proc_node) {
+		bool match = false;
+
+		if (count >= REKERNEL_FLUSH_MAX_PROCS)
+			break;
+
+		spin_lock(&proc->inner_lock);
+		if (!proc->is_dead && !proc->is_frozen && proc->tsk && line_is_frozen(proc->tsk)) {
+			if (filter_pid)
+				match = (proc->pid == target_pid);
+			else if (filter_uid)
+				match = (task_uid(proc->tsk).val == target_uid);
+			else
+				match = (task_uid(proc->tsk).val >= MIN_USERAPP_UID);
+
+			if (match) {
+				proc->tmp_ref++;
+				targets[count++] = proc;
+			}
+		}
+		spin_unlock(&proc->inner_lock);
+	}
+	mutex_unlock(binder_procs_lock);
+
+	for (i = 0; i < count; i++) {
+		total_freed += binder_cleanup_flush_proc(targets[i]);
+		binder_cleanup_put_proc(targets[i]);
+	}
+
+	kfree(targets);
+	return total_freed;
+}
+#else
+bool rekernel_async_cleanup_is_available(void)
+{
+	return false;
+}
+
+bool rekernel_async_cleanup_is_enabled(void)
+{
+	return false;
+}
+
+int rekernel_async_cleanup_set_enabled(bool enable)
+{
+	return -EOPNOTSUPP;
+}
+
+s64 rekernel_async_cleanup_freed_count(void)
+{
+	return 0;
+}
+
+int rekernel_async_cleanup_flush(bool filter_uid, uid_t target_uid,
+				 bool filter_pid, pid_t target_pid)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 
@@ -553,6 +789,7 @@ int __nocfi register_binder_cleanup(void) {
 	if (rc != LINE_SUCCESS)
 		goto unregister_write_done;
 
+	atomic_set(&binder_cleanup_available, 1);
 	return LINE_SUCCESS;
 
 unregister_write_done:
@@ -573,6 +810,7 @@ void unregister_binder_cleanup(void) {
 	if (!binder_cleanup_wq)
 		return;
 
+	atomic_set(&binder_cleanup_available, 0);
 	tracepoint_probe_unregister(binder_alloc_buf_tp, line_binder_transaction_alloc_buf, NULL);
 	tracepoint_synchronize_unregister();
 	tracepoint_probe_unregister(binder_write_done_tp, line_binder_write_done, NULL);

@@ -7,6 +7,7 @@
  *              LEGACY_NETLINK is defined. Builds/multicasts event strings to
  *              userspace and receives MONITOR_NET commands.
  */
+#include <linux/limits.h>
 #include <linux/skbuff.h>
 #include <linux/netlink.h>
 #include <linux/proc_fs.h>
@@ -80,24 +81,24 @@ static int rekernel_genl_del_monitor_net(struct sk_buff *skb, struct genl_info *
 	return 0;
 }
 
-/* user -> kernel: reply unicast with the module version string. */
-static int rekernel_genl_get_version(struct sk_buff *skb, struct genl_info *info)
+static int rekernel_genl_reply_msg(struct genl_info *info, u8 cmd, const char *msg)
 {
 	struct sk_buff *reply;
 	void *msg_head;
+	size_t len = strlen(msg) + 1;
 
-	reply = genlmsg_new(nla_total_size(sizeof(REKERNEL_MAJOR_VERSION)), GFP_KERNEL);
+	reply = genlmsg_new(nla_total_size(len), GFP_KERNEL);
 	if (!reply)
 		return -ENOMEM;
 
 	msg_head = genlmsg_put(reply, info->snd_portid, info->snd_seq,
-			       &rekernel_genl_family, 0, REKERNEL_C_GET_VERSION);
+			       &rekernel_genl_family, 0, cmd);
 	if (!msg_head) {
 		nlmsg_free(reply);
 		return -ENOMEM;
 	}
 
-	if (nla_put_string(reply, REKERNEL_A_MSG, REKERNEL_MAJOR_VERSION)) {
+	if (nla_put_string(reply, REKERNEL_A_MSG, msg)) {
 		genlmsg_cancel(reply, msg_head);
 		nlmsg_free(reply);
 		return -EMSGSIZE;
@@ -107,10 +108,99 @@ static int rekernel_genl_get_version(struct sk_buff *skb, struct genl_info *info
 	return genlmsg_reply(reply, info);
 }
 
+static void rekernel_genl_format_async_status(char *buf, size_t size)
+{
+	bool available = rekernel_async_cleanup_is_available();
+
+	scnprintf(buf, size,
+		  "type=AsyncStatus,available=%d,enabled=%d,freed=%lld,flush_supported=%d;",
+		  available ? 1 : 0,
+		  rekernel_async_cleanup_is_enabled() ? 1 : 0,
+		  (long long)rekernel_async_cleanup_freed_count(),
+		  available ? 1 : 0);
+}
+
+/* user -> kernel: reply unicast with the module version string. */
+static int rekernel_genl_get_version(struct sk_buff *skb, struct genl_info *info)
+{
+	return rekernel_genl_reply_msg(info, REKERNEL_C_GET_VERSION, REKERNEL_MAJOR_VERSION);
+}
+
+/* user -> kernel: toggle CLEAN_UP_ASYNC_BINDER at runtime. */
+static int rekernel_genl_set_async_cleanup(struct sk_buff *skb, struct genl_info *info)
+{
+	char msg[PACKET_SIZE];
+	bool enable;
+	int rc;
+
+	if (task_uid(current).val > MAX_SYSTEM_UID)
+		return -EPERM;
+
+	if (!info->attrs[REKERNEL_A_ENABLE])
+		return -EINVAL;
+
+	enable = nla_get_u32(info->attrs[REKERNEL_A_ENABLE]) != 0;
+	rc = rekernel_async_cleanup_set_enabled(enable);
+	if (rc < 0)
+		return rc;
+
+#ifdef DEBUG
+	pr_info("Re-Kernel setAsyncCleanup enable=%d\n", enable ? 1 : 0);
+#endif
+	rekernel_genl_format_async_status(msg, sizeof(msg));
+	return rekernel_genl_reply_msg(info, REKERNEL_C_SET_ASYNC_CLEANUP, msg);
+}
+
+/* user -> kernel: query async binder cleanup availability, state, and freed count. */
+static int rekernel_genl_get_async_status(struct sk_buff *skb, struct genl_info *info)
+{
+	char msg[PACKET_SIZE];
+
+	rekernel_genl_format_async_status(msg, sizeof(msg));
+	return rekernel_genl_reply_msg(info, REKERNEL_C_GET_ASYNC_STATUS, msg);
+}
+
+/* user -> kernel: actively prune superseded TF_UPDATE_TXN async transactions. */
+static int rekernel_genl_flush_async_binder(struct sk_buff *skb, struct genl_info *info)
+{
+	char msg[PACKET_SIZE];
+	bool filter_uid = false;
+	bool filter_pid = false;
+	uid_t target_uid = 0;
+	pid_t target_pid = 0;
+	int freed;
+
+	if (task_uid(current).val > MAX_SYSTEM_UID)
+		return -EPERM;
+
+	if (!rekernel_async_cleanup_is_available())
+		return -EOPNOTSUPP;
+
+	if (info->attrs[REKERNEL_A_PID]) {
+		u32 raw_pid = nla_get_u32(info->attrs[REKERNEL_A_PID]);
+		if (raw_pid == 0 || raw_pid > (u32)INT_MAX)
+			return -EINVAL;
+		target_pid = (pid_t)raw_pid;
+		filter_pid = true;
+	} else if (info->attrs[REKERNEL_A_UID]) {
+		target_uid = (uid_t)nla_get_u32(info->attrs[REKERNEL_A_UID]);
+		filter_uid = true;
+	}
+
+	freed = rekernel_async_cleanup_flush(filter_uid, target_uid, filter_pid, target_pid);
+	if (freed < 0)
+		return freed;
+
+	scnprintf(msg, sizeof(msg), "type=AsyncFlush,freed=%d,total_freed=%lld;",
+		  freed, (long long)rekernel_async_cleanup_freed_count());
+	return rekernel_genl_reply_msg(info, REKERNEL_C_FLUSH_ASYNC_BINDER, msg);
+}
+
 static const struct nla_policy rekernel_genl_policy[REKERNEL_A_MAX + 1] = {
 	[REKERNEL_A_MSG] = { .type = NLA_NUL_STRING, .len = PACKET_SIZE - 1 },
 	[REKERNEL_A_UID] = { .type = NLA_U32 },
 	[REKERNEL_A_PID] = { .type = NLA_U32 },
+	[REKERNEL_A_ENABLE] = { .type = NLA_U32 },
 };
 
 static const struct genl_ops rekernel_genl_ops[] = {
@@ -125,6 +215,18 @@ static const struct genl_ops rekernel_genl_ops[] = {
 	{
 		.cmd  = REKERNEL_C_GET_VERSION,
 		.doit = rekernel_genl_get_version,
+	},
+	{
+		.cmd  = REKERNEL_C_SET_ASYNC_CLEANUP,
+		.doit = rekernel_genl_set_async_cleanup,
+	},
+	{
+		.cmd  = REKERNEL_C_GET_ASYNC_STATUS,
+		.doit = rekernel_genl_get_async_status,
+	},
+	{
+		.cmd  = REKERNEL_C_FLUSH_ASYNC_BINDER,
+		.doit = rekernel_genl_flush_async_binder,
 	},
 };
 
