@@ -11,6 +11,7 @@ on:
         options:
           - lineageos
           - ack-lts
+          - ack-5.15
       prefer_theirs_paths:
         description: "仅对指定冲突文件路径采纳上游版本（空格分隔，默认留空严格中止）"
         required: false
@@ -64,6 +65,10 @@ jobs:
             ack-lts)
               UPSTREAM_URL="https://android.googlesource.com/kernel/common"
               UPSTREAM_REF="android13-5.15-lts"
+              ;;
+            ack-5.15)
+              UPSTREAM_URL="https://android.googlesource.com/kernel/common"
+              UPSTREAM_REF="android13-5.15"
               ;;
           esac
 
