@@ -20,8 +20,10 @@
 #include <linux/mman.h>
 #include <linux/moduleparam.h>
 #include <linux/pagemap.h>
+#include <linux/personality.h>
 #include <linux/poll.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/mm.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -249,7 +251,7 @@ static void async_io_complete(struct kiocb *kiocb, long ret, long ret2)
 	spin_lock_irqsave(&io_ctx->lock, flags);
 	if (ret < 0 && !io_ctx->ret)
 		io_ctx->ret = ret;
-	else
+	else if (ret > 0)
 		io_ctx->bytes_read += ret;
 
 	io_ctx->nr_reqs--;
@@ -547,7 +549,7 @@ static int wrap_io_prepare(struct file *file, loff_t file_offs, u8 *dst_buf, lof
 
 	nr_bounce_pages = (start_bounce_len + end_bounce_len) / PAGE_SIZE;
 	for (i = 0; i < nr_bounce_pages; i++) {
-		bounce_bufs[i] = (u8 *)__get_free_page(GFP_KERNEL);
+		bounce_bufs[i] = (u8 *)get_zeroed_page(GFP_KERNEL);
 		if (!bounce_bufs[i]) {
 			ret = -ENOMEM;
 			goto err_free_bounce_pages;
@@ -630,7 +632,8 @@ static void wrap_io_complete(struct wrap_io_ctx *io_ctx)
 	loff_t file_offs = io_ctx->file_seg.offs;
 	int i;
 
-	if (io_ctx->bytes_read < (offset_in_page(file_offs) + io_ctx->file_seg.len))
+	if (io_ctx->ret ||
+	    (io_ctx->bytes_read < (offset_in_page(file_offs) + io_ctx->file_seg.len)))
 		goto out;
 
 	tot_len = io_ctx->file_seg.len;
@@ -899,8 +902,11 @@ static struct wrap_content *alloc_dmabuf_content(struct dma_buf *dmabuf,
 
 /* Generic wrapfd */
 struct wrap_owner {
-	struct task_struct *task;
+	struct mm_struct *mm;
+	pid_t pid;
 	struct device *dev;
+	struct mm_struct *dropped_mm;
+	struct device *dropped_dev;
 };
 
 struct wrap_ctx_mapping {
@@ -920,6 +926,7 @@ struct wrap_ctx {
 	unsigned long use_count;
 	bool unusable;
 	struct list_head event_list;
+	bool make_inode;
 };
 
 /*
@@ -1050,48 +1057,86 @@ static struct wrap_ctx *create_wrap_ctx(void)
 	return ctx;
 }
 
+static inline void wrap_ctx_lock(struct wrap_ctx *ctx)
+	__acquires(&ctx->lock)
+{
+	spin_lock(&ctx->lock);
+}
+
+static inline void wrap_ctx_unlock(struct wrap_ctx *ctx)
+	__releases(&ctx->lock)
+{
+	struct mm_struct *mm = ctx->owner.dropped_mm;
+	struct device *dev = ctx->owner.dropped_dev;
+
+	if (mm)
+		ctx->owner.dropped_mm = NULL;
+	else if (dev)
+		ctx->owner.dropped_dev = NULL;
+	spin_unlock(&ctx->lock);
+
+	/* Neither of these should be invoked with a spinlock held. */
+	if (mm)
+		mmdrop(mm);
+	else if (dev)
+		put_device(dev);
+}
+
+static inline void __reset_owner(struct wrap_ctx *ctx)
+{
+	assert_spin_locked(&ctx->lock);
+	if (ctx->owner.mm) {
+		/*
+		 * Defer mmdrop() until wrap_ctx_unlock() so it is not invoked
+		 * while holding ctx->lock.
+		 */
+		WARN_ON_ONCE(ctx->owner.dropped_mm);
+		ctx->owner.dropped_mm = ctx->owner.mm;
+		ctx->owner.mm = NULL;
+	} else if (ctx->owner.dev) {
+		/*
+		 * put_device() cannot be called with a spinlock held, so store it here, and free it
+		 * later in wrap_ctx_unlock(), after dropping the lock.
+		 */
+		WARN_ON_ONCE(ctx->owner.dropped_dev);
+		ctx->owner.dropped_dev = ctx->owner.dev;
+		ctx->owner.dev = NULL;
+	}
+}
+
 static inline void reset_owner(struct wrap_ctx *ctx)
 {
 	assert_spin_locked(&ctx->lock);
-	if (ctx->owner.task) {
-		put_task_struct(ctx->owner.task);
-		ctx->owner.task = NULL;
-	} else {
-		/*
-		 * The caller is responsible for releasing their reference on `ctx->owner.dev` via
-		 * put_device() outside of the spinlock.
-		 */
-		ctx->owner.dev = NULL;
-	}
+	__reset_owner(ctx);
 	ctx->allow_guests = false;
 	generate_event(ctx, WRAPFD_EVENT_UNOWN);
 }
 
-static inline struct task_struct *get_valid_owner(struct wrap_ctx *ctx)
+static inline struct mm_struct *get_valid_owner_mm(struct wrap_ctx *ctx)
 {
 	assert_spin_locked(&ctx->lock);
 
-	if (!ctx->owner.task)
+	if (!ctx->owner.mm)
 		return NULL;
 
-	/* If task exits (passed exit_mm), reset the owner. */
-	if (!ctx->owner.task->mm)
+	/* If all threads in the owning process exited (passed exit_mm), reset the owner. */
+	if (!atomic_read(&ctx->owner.mm->mm_users))
 		reset_owner(ctx);
 
-	return ctx->owner.task;
+	return ctx->owner.mm;
 }
 
 static inline bool has_owner(struct wrap_ctx *ctx)
 {
-	return get_valid_owner(ctx) || ctx->owner.dev;
+	return get_valid_owner_mm(ctx) || ctx->owner.dev;
 }
 
 static inline bool is_owner_task(struct wrap_ctx *ctx,
 				 struct task_struct *task)
 {
-	struct task_struct *owner_task = get_valid_owner(ctx);
+	struct mm_struct *owner_mm = get_valid_owner_mm(ctx);
 
-	return owner_task && task && task->group_leader == owner_task;
+	return owner_mm && task && task->mm == owner_mm;
 }
 
 static inline bool is_owner_dev(struct wrap_ctx *ctx,
@@ -1172,9 +1217,8 @@ static void destroy_wrap_ctx(struct wrap_ctx *ctx)
 {
 	struct wrap_event_info *event_info, *tmp;
 	struct wrap_content *content = NULL;
-	struct device *dev = NULL;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (ctx->content) {
 		content = ctx->content;
 		ctx->content = NULL;
@@ -1188,19 +1232,14 @@ static void destroy_wrap_ctx(struct wrap_ctx *ctx)
 		spin_unlock(&file_mon->event_lock);
 	}
 
-	if (ctx->owner.task)
-		put_task_struct(ctx->owner.task);
-	else if (ctx->owner.dev)
-		dev = ctx->owner.dev;
-	spin_unlock(&ctx->lock);
+	__reset_owner(ctx);
+	wrap_ctx_unlock(ctx);
 
 	if (content) {
 		notify_content_release(content);
 		put_content(content);
 	}
 
-	/* put_device() cannot be called in atomic context. */
-	put_device(dev);
 	kfree(ctx);
 
 }
@@ -1212,15 +1251,19 @@ static inline int publish_wrap(struct wrap_ctx *ctx,
 	struct content_attribs attrs;
 	struct file *file;
 	int err;
-	int fd;
+	int fd, flags;
 
 	content->ops->get_content_attribs(content, &attrs);
 	fd = get_unused_fd_flags(0);
 	if (fd < 0)
 		return fd;
 
-	file = anon_inode_getfile_secure("[wrapfd]", &wrap_fops, ctx,
-					 attrs.writable ? O_RDWR : O_RDONLY, NULL);
+	flags = attrs.writable ? O_RDWR : O_RDONLY;
+
+	if (ctx->make_inode)
+		file = anon_inode_getfile_secure("[wrapfd]", &wrap_fops, ctx, flags, NULL);
+	else
+		file = anon_inode_getfile("[wrapfd]", &wrap_fops, ctx, flags);
 	if (IS_ERR(file)) {
 		err = PTR_ERR(file);
 		goto put_fd;
@@ -1246,13 +1289,15 @@ static inline int publish_wrap(struct wrap_ctx *ctx,
 	/*
 	 * Anonymous inodes are created with size == 0. To ensure that calls
 	 * like fstat() work as expected, copy the size from the buffer we are
-	 * wrapping.
+	 * wrapping. However, this can only be done safely on inodes that
+	 * are not the singleton anonymous inode.
 	 */
-	i_size_write(file_inode(file), attrs.size);
+	if (ctx->make_inode)
+		i_size_write(file_inode(file), attrs.size);
 	ctx->content = content;
-	fd_install(fd, file);
 	/* Set FD_CLOEXEC flag for wrapfd the same as its content */
 	set_close_on_exec(fd, content->close_on_exec ? 1 : 0);
+	fd_install(fd, file);
 
 	return fd;
 put_file:
@@ -1342,11 +1387,11 @@ static void wrap_vm_open(struct vm_area_struct *vma)
 	if (mapping->content_vm_ops && mapping->content_vm_ops->open)
 		mapping->content_vm_ops->open(vma);
 
-	spin_lock(&mapping->ctx->lock);
+	wrap_ctx_lock(mapping->ctx);
 	mapping->ctx->map_count++;
 	refcount_inc(&mapping->refcnt);
 	generate_event(mapping->ctx, WRAPFD_EVENT_MAP);
-	spin_unlock(&mapping->ctx->lock);
+	wrap_ctx_unlock(mapping->ctx);
 }
 
 static void wrap_vm_close(struct vm_area_struct *vma)
@@ -1360,7 +1405,7 @@ static void wrap_vm_close(struct vm_area_struct *vma)
 		mapping->content_vm_ops->close(vma);
 
 	ctx = mapping->ctx;
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (ctx->map_count > 0)
 		ctx->map_count--;
 	else
@@ -1371,7 +1416,7 @@ static void wrap_vm_close(struct vm_area_struct *vma)
 		kfree(mapping);
 	}
 	generate_event(ctx, WRAPFD_EVENT_UNMAP);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 	if (file)
 		fput(file);
 }
@@ -1384,7 +1429,7 @@ static int wrap_mmap(struct file *file, struct vm_area_struct *vma)
 	bool make_rdonly = false;
 	int ret = 0;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (!ctx->allow_guests && has_owner(ctx) &&
 	    !is_owner_task(ctx, current)) {
 		ret = -EBUSY;
@@ -1416,6 +1461,49 @@ static int wrap_mmap(struct file *file, struct vm_area_struct *vma)
 		make_rdonly = !!(vma->vm_flags & VM_MAYWRITE);
 	}
 
+	/*
+	 * COW-capable mappings can be used to extract the pfn of the different pages that can back
+	 * a buffer. In this context, COW-capable mappings do not make much sense, as a COW
+	 * allocated page would not be part of the DMABUF's constituent pages anyway, so just forbid
+	 * those types of mappings.
+	 */
+	if (is_cow_mapping(vma->vm_flags)) {
+		ret = -EINVAL;
+		goto put_ctx;
+	}
+
+	/*
+	 * wrapfds are not meant to be executable. PROT_EXEC can be set explicitly by the caller,
+	 * implicitly in do_mmap() if the process' personality contains the READ_IMPLIES_EXEC flag,
+	 * or both.
+	 *
+	 * On kernel versions 6.15+ SB_I_NOEXEC is set on the anonymous inode superblock via
+	 * commit 1ed95281c0c7 ("anon_inode: raise SB_I_NODEV and SB_I_NOEXEC"). So, the
+	 * READ_IMPLIES_EXEC flag does not set PROT_EXEC, and if the caller requests it, mmap()
+	 * fails with errno set to EPERM. This is only necessary for kernels that do not set
+	 * SB_I_NOEXEC on the anonymous inode superblock, so anything prior to 6.15.
+	 *
+	 * To emulate that as closely as possible, if the process' personality flags contains
+	 * READ_IMPLIES_EXEC, and prot contains PROT_READ, then assume it contains PROT_EXEC because
+	 * it was set implicitly--even if the caller set it themselves--and clear the corresponding
+	 * VM_EXEC flag, as well as VM_MAYEXEC to prevent upgrades via mprotect().
+	 *
+	 * Otherwise, the caller set PROT_EXEC explicitly, and that is rejected with errno set to
+	 * EPERM.
+	 *
+	 * The catch is that callers with the READ_IMPLIES_EXEC personality flag that explicitly
+	 * request PROT_EXEC will succeed, but their mappings will not be executable.
+	 */
+	if ((current->personality & READ_IMPLIES_EXEC) && (vma->vm_flags & VM_READ)) {
+		vma->vm_flags &= ~VM_EXEC;
+		vma_set_page_prot(vma);
+	}
+
+	if (vma->vm_flags & VM_EXEC) {
+		ret = -EPERM;
+		goto put_ctx;
+	}
+
 	if (content->ops->mmap_prepare) {
 		ret = content->ops->mmap_prepare(content, vma);
 		if (ret) {
@@ -1432,7 +1520,7 @@ static int wrap_mmap(struct file *file, struct vm_area_struct *vma)
 put_ctx:
 	context_unuse(ctx);
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	if (ret)
 		goto err;
@@ -1463,7 +1551,14 @@ unlock:
 	}
 	vma->vm_flags |= VM_DONTCOPY;
 
-	spin_lock(&ctx->lock);
+	if (vma->vm_flags & VM_EXEC) {
+		pr_warn("wrapfd content cannot be mapped as executable\n");
+		ret = -EPERM;
+		goto err_free_mapping;
+	}
+	vma->vm_flags &= ~VM_MAYEXEC;
+
+	wrap_ctx_lock(ctx);
 	mapping->content_vm_ops = vma->vm_ops;
 	if (vma->vm_ops)
 		mapping->vm_ops = *vma->vm_ops;
@@ -1481,15 +1576,15 @@ unlock:
 	if (vma->vm_file != file)
 		mapping->file = get_file(file);
 	generate_event(ctx, WRAPFD_EVENT_MAP);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return 0;
 err_free_mapping:
 	kfree(mapping);
 err_dec:
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	ctx->map_count--;
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 err:
 	return ret;
 }
@@ -1500,7 +1595,7 @@ static loff_t wrap_llseek(struct file *file, loff_t offs, int whence)
 	struct wrap_content *content;
 	loff_t ret = 0;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (!ctx->allow_guests && has_owner(ctx) &&
 	    !is_owner_task(ctx, current)) {
 		ret = -EBUSY;
@@ -1525,16 +1620,16 @@ static loff_t wrap_llseek(struct file *file, loff_t offs, int whence)
 	if (!context_use(ctx))
 		ret = -ENOENT;
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	if (ret)
 		return ret;
 
 	ret = content->ops->llseek(content, offs, whence);
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	context_unuse(ctx);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -1561,7 +1656,7 @@ static int get_wrap_state(struct wrap_ctx *ctx,
 	if (wrapfd_get_state.reserved || wrapfd_get_state.pad)
 		return -EINVAL;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	/*
 	 * If usage is blocked, the content is being rewrapped or emptied.
 	 * Treat this as if the wrap is already empty.
@@ -1575,7 +1670,7 @@ static int get_wrap_state(struct wrap_ctx *ctx,
 	} else {
 		wrapfd_get_state.state = WRAPFD_CONTENT_EMPTY;
 	}
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	if (copy_to_user(user_wrapfd_get_state, &wrapfd_get_state,
 			 sizeof(wrapfd_get_state)))
@@ -1588,7 +1683,10 @@ static int wrap_file_acquire_ownership(struct wrap_ctx *ctx)
 {
 	int ret = 0;
 
-	spin_lock(&ctx->lock);
+	if (!current->mm)
+		return -EINVAL;
+
+	wrap_ctx_lock(ctx);
 
 	if (is_owner_task(ctx, current))
 		goto unlock;
@@ -1608,10 +1706,12 @@ static int wrap_file_acquire_ownership(struct wrap_ctx *ctx)
 		goto unlock;
 	}
 
-	ctx->owner.task = get_task_struct(current->group_leader);
+	mmgrab(current->mm);
+	ctx->owner.mm = current->mm;
+	ctx->owner.pid = task_tgid_nr(current);
 	generate_event(ctx, WRAPFD_EVENT_OWN);
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -1620,14 +1720,14 @@ static int wrap_file_release_ownership(struct wrap_ctx *ctx)
 {
 	int ret = 0;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (!is_owner_task(ctx, current)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
 	reset_owner(ctx);
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -1687,7 +1787,7 @@ static int wrap_file_load(struct wrap_ctx *ctx,
 		goto put_file;
 	}
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (!ctx->allow_guests && has_owner(ctx) &&
 	    !is_owner_task(ctx, current))
 		ret = -EBUSY;
@@ -1695,7 +1795,7 @@ static int wrap_file_load(struct wrap_ctx *ctx,
 		ret = context_use(ctx) ? 0 : -ENOENT;
 	if (!ret)
 		generate_event(ctx, WRAPFD_EVENT_LOAD);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	if (ret)
 		goto put_file;
@@ -1713,10 +1813,10 @@ static int wrap_file_load(struct wrap_ctx *ctx,
 
 	ret = content->ops->load(content, file, file_offs, buf_offs, len);
 put_ctx:
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	context_unuse(ctx);
 	generate_event(ctx, WRAPFD_EVENT_LOAD_DONE);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 put_file:
 	fput(file);
 
@@ -1730,6 +1830,7 @@ static int wrap_file_rewrap(struct wrap_ctx *ctx,
 	struct wrap_content *new_content;
 	struct wrap_content *content;
 	struct wrap_ctx *new_ctx;
+	bool make_inode, orig_writable;
 	int ret = 0;
 
 	if (copy_from_user(&wrapfd_rewrap, user_wrapfd_rewrap,
@@ -1742,17 +1843,19 @@ static int wrap_file_rewrap(struct wrap_ctx *ctx,
 	if (wrapfd_rewrap.reserved || wrapfd_rewrap.pad)
 		return -EINVAL;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	ret = block_usage(ctx, NULL);
 	if (!ret) {
 		content = ctx->content;
 		ctx->content = NULL;
 	}
-	spin_unlock(&ctx->lock);
+	make_inode = ctx->make_inode;
+	wrap_ctx_unlock(ctx);
 
 	if (ret)
 		goto out;
 
+	orig_writable = content->ops->is_writable(content);
 	new_content = content->ops->make_writable(content,
 				(wrapfd_rewrap.prot & PROT_WRITE) != 0);
 	if (IS_ERR(new_content)) {
@@ -1766,6 +1869,7 @@ static int wrap_file_rewrap(struct wrap_ctx *ctx,
 		ret = -ENOMEM;
 		goto free_new_content;
 	}
+	new_ctx->make_inode = make_inode;
 
 	ret = publish_wrap(new_ctx, content, new_content);
 	if (ret < 0)
@@ -1777,9 +1881,9 @@ static int wrap_file_rewrap(struct wrap_ctx *ctx,
 		put_content(content);
 	}
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	unblock_usage(ctx);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 
@@ -1788,15 +1892,17 @@ free_new_ctx:
 free_new_content:
 	if (new_content != content)
 		put_content(new_content);
+	else
+		content->ops->make_writable(content, orig_writable);
 restore_content:
 	/*
 	 * Restore original wrap. We are the owner and the wrap
 	 * is empty, so it could not have changed from under us.
 	 */
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	ctx->content = content;
 	unblock_usage(ctx);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 out:
 	return ret;
 }
@@ -1806,7 +1912,7 @@ static int wrap_file_empty(struct wrap_ctx *ctx, struct device *dev)
 	struct wrap_content *content;
 	int ret = 0;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	ret = block_usage(ctx, dev);
 	if (ret)
@@ -1816,7 +1922,7 @@ static int wrap_file_empty(struct wrap_ctx *ctx, struct device *dev)
 	ctx->content = NULL;
 	unblock_usage(ctx);
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	if (!ret) {
 		notify_content_release(content);
@@ -1831,7 +1937,7 @@ static int wrap_file_allow_guests(struct wrap_ctx *ctx, bool allow, struct task_
 {
 	int ret = 0;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	if (allow) {
 		if (!is_owner_task(ctx, task) && !is_owner_dev(ctx, dev)) {
@@ -1851,7 +1957,7 @@ static int wrap_file_allow_guests(struct wrap_ctx *ctx, bool allow, struct task_
 
 	ctx->allow_guests = allow;
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -1913,7 +2019,7 @@ static int wrap_file_repopulate(struct wrapfd_repopulate *wrapfd_repopulate)
 	}
 
 	ctx = file->private_data;
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	if (has_owner(ctx) && !is_owner_task(ctx, current)) {
 		ret = -EBUSY;
@@ -1933,7 +2039,7 @@ static int wrap_file_repopulate(struct wrapfd_repopulate *wrapfd_repopulate)
 
 	ctx->unusable = true;
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 	if (ret)
 		goto put_file;
 
@@ -1948,13 +2054,18 @@ unlock:
 	set_close_on_exec(wrapfd_repopulate->wrapfd,
 			  content->close_on_exec ? 1 : 0);
 unblock:
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (!ret) {
-		i_size_write(file_inode(file), attrs.size);
+		/*
+		 * i_size_write() can only be invoked on inodes that are not the singleton anon
+		 * inode.
+		 */
+		if (ctx->make_inode)
+			i_size_write(file_inode(file), attrs.size);
 		ctx->content = content;
 	}
 	unblock_usage(ctx);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 put_file:
 	fdput(f);
 
@@ -1966,7 +2077,7 @@ static int wrap_file_ioctl(struct wrap_ctx *ctx,
 {
 	int ret = 0;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	if (!ctx->allow_guests && has_owner(ctx) &&
 	    !is_owner_task(ctx, current)) {
 		ret = -EBUSY;
@@ -1994,16 +2105,16 @@ static int wrap_file_ioctl(struct wrap_ctx *ctx,
 		goto unlock;
 	}
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	if (ret)
 		return ret;
 
 	ret = ctx->content->ops->ioctl(ctx->content, cmd, arg);
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	context_unuse(ctx);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -2066,12 +2177,10 @@ static long wrap_compat_ioctl(struct file *file, unsigned int cmd, unsigned long
 static void wrap_show_fdinfo(struct seq_file *m, struct file *file)
 {
 	struct wrap_ctx *ctx = file->private_data;
-	struct task_struct *owner_task;
 
-	spin_lock(&ctx->lock);
-	owner_task = get_valid_owner(ctx);
-	if (owner_task) {
-		seq_printf(m, "owner:\t%d\n", owner_task->pid);
+	wrap_ctx_lock(ctx);
+	if (get_valid_owner_mm(ctx)) {
+		seq_printf(m, "owner:\t%d\n", ctx->owner.pid);
 	} else {
 		if (ctx->owner.dev)
 			seq_printf(m, "owner:\t<device>\n");
@@ -2088,7 +2197,7 @@ static void wrap_show_fdinfo(struct seq_file *m, struct file *file)
 			   content->ops->is_writable(content) ? "no" : "yes");
 		content->ops->show_fdinfo(content, m);
 	}
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 }
 #endif
 
@@ -2114,7 +2223,7 @@ int wrapfd_get_mappable(struct file *file, struct device *dev,
 
 	ctx = file->private_data;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	if (has_owner(ctx) && !is_owner_dev(ctx, dev) &&
 	    !is_owner_task(ctx, current)) {
@@ -2144,7 +2253,7 @@ int wrapfd_get_mappable(struct file *file, struct device *dev,
 
 	context_unuse(ctx);
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -2167,7 +2276,7 @@ int wrapfd_put_mappable(struct file *file, struct device *dev,
 
 	ctx = file->private_data;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	if (!ctx->content) {
 		ret = -EINVAL;
@@ -2181,7 +2290,7 @@ int wrapfd_put_mappable(struct file *file, struct device *dev,
 		ctx->map_count--;
 	generate_event(ctx, WRAPFD_EVENT_UNMAP);
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -2200,7 +2309,7 @@ int wrapfd_acquire_ownership(struct file *file, struct device *dev)
 
 	ctx = file->private_data;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	if (has_owner(ctx)) {
 		if (is_owner_dev(ctx, dev))
@@ -2224,7 +2333,7 @@ int wrapfd_acquire_ownership(struct file *file, struct device *dev)
 already_owned:
 	ret = 0;
 unlock:
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -2243,7 +2352,7 @@ int wrapfd_release_ownership(struct file *file, struct device *dev)
 
 	ctx = file->private_data;
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	if (!is_owner_dev(ctx, dev)) {
 		ret = -EBUSY;
@@ -2258,11 +2367,7 @@ int wrapfd_release_ownership(struct file *file, struct device *dev)
 	reset_owner(ctx);
 	ret = 0;
 unlock:
-	spin_unlock(&ctx->lock);
-
-	/* put_device() cannot be called in atomic context. */
-	if (!ret)
-		put_device(dev);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -2276,7 +2381,7 @@ int wrapfd_add_listener(struct file *file, struct device *dev,
 	struct wrap_ctx *ctx;
 	int ret;
 
-	if (WARN_ON(!dev))
+	if (!dev)
 		return -ENODEV;
 
 	if (!is_wrapfd_file(file))
@@ -2296,7 +2401,7 @@ int wrapfd_add_listener(struct file *file, struct device *dev,
 	init_completion(&listener->comp);
 	refcount_set(&listener->refcnt, 1);
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 
 	if (has_owner(ctx) && !is_owner_dev(ctx, dev) &&
 	    !is_owner_task(ctx, current)) {
@@ -2321,7 +2426,7 @@ unlock:
 	} else {
 		kfree(listener);
 	}
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 
 	return ret;
 }
@@ -2446,7 +2551,7 @@ static int wrap_file(struct wrap_ctx *ctx, __u32 fd, __u32 prot)
 	return wrapfd;
 }
 
-static int __create_wrapfd(int fd, int prot)
+static int __create_wrapfd(int fd, int prot, bool make_inode)
 {
 	struct wrap_ctx *ctx;
 	int ret;
@@ -2455,6 +2560,7 @@ static int __create_wrapfd(int fd, int prot)
 	if (!ctx)
 		return -ENOMEM;
 
+	ctx->make_inode = make_inode;
 	ret = wrap_file(ctx, fd, prot);
 	if (ret < 0)
 		destroy_wrap_ctx(ctx);
@@ -2489,7 +2595,7 @@ static __s64 add_monitor(struct file_monitor *file_mon, struct wrapfd_add_monito
 	ctx = file->private_data;
 	tmp = kzalloc(sizeof(*tmp), GFP_KERNEL);
 
-	spin_lock(&ctx->lock);
+	wrap_ctx_lock(ctx);
 	spin_lock(&file_mon->event_lock);
 	event_info = find_wrap_event_info_by_ctx(file_mon, ctx);
 	if (!event_info && tmp) {
@@ -2505,7 +2611,7 @@ static __s64 add_monitor(struct file_monitor *file_mon, struct wrapfd_add_monito
 		ret = -ENOMEM;
 	}
 	spin_unlock(&file_mon->event_lock);
-	spin_unlock(&ctx->lock);
+	wrap_ctx_unlock(ctx);
 	fdput(f);
 	kfree(tmp);
 
@@ -2821,7 +2927,7 @@ static long wrapfd_dev_ioctl(struct file *file, unsigned int cmd,
 		if (wrapfd_wrap.reserved)
 			return -EINVAL;
 
-		ret = __create_wrapfd(wrapfd_wrap.fd, wrapfd_wrap.prot);
+		ret = __create_wrapfd(wrapfd_wrap.fd, wrapfd_wrap.prot, true);
 		break;
 	case WRAPFD_DEV_IOC_ADD_MONITOR:
 		ret = wrapfd_dev_add_monitor(file, arg);
@@ -2865,7 +2971,7 @@ static __poll_t wrapfd_dev_poll(struct file *file, struct poll_table_struct *wai
 #if IS_ENABLED(CONFIG_KUNIT)
 int create_wrapfd(int fd, int prot)
 {
-	return __create_wrapfd(fd, prot);
+	return __create_wrapfd(fd, prot, false);
 }
 EXPORT_SYMBOL_NS_GPL(create_wrapfd, EXPORTED_FOR_KUNIT_TESTING);
 
