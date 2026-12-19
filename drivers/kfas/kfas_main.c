@@ -218,8 +218,8 @@ static enum hrtimer_restart kfas_pre_rescue_timer_cb(struct hrtimer *timer)
 {
 	if (READ_ONCE(g_kfas.session_active) &&
 	    READ_ONCE(g_kfas.rendering_active) &&
-	    g_kfas.wq)
-		queue_work(g_kfas.wq, &g_kfas.pre_rescue_work);
+	    g_kfas.rescue_wq)
+		queue_work(g_kfas.rescue_wq, &g_kfas.pre_rescue_work);
 	return HRTIMER_NORESTART;
 }
 
@@ -236,8 +236,8 @@ static enum hrtimer_restart kfas_rescue_timer_cb(struct hrtimer *timer)
 {
 	if (READ_ONCE(g_kfas.session_active) &&
 	    READ_ONCE(g_kfas.rendering_active) &&
-	    g_kfas.wq)
-		queue_work(g_kfas.wq, &g_kfas.rescue_work);
+	    g_kfas.rescue_wq)
+		queue_work(g_kfas.rescue_wq, &g_kfas.rescue_work);
 	return HRTIMER_NORESTART;
 }
 
@@ -488,6 +488,18 @@ static int __init kfas_init(void)
 				    1);
 	if (!g_kfas.wq)
 		return -ENOMEM;
+	/*
+	 * Rescue work must not queue behind the serialized control works
+	 * (frame, placement, daily and touch) on the shared KFAS workqueue.
+	 * Both queues still serialize state through ctrl_mutex.
+	 */
+	g_kfas.rescue_wq = alloc_workqueue("kfas_rescue_wq",
+					   WQ_HIGHPRI | WQ_UNBOUND |
+					   WQ_MEM_RECLAIM, 1);
+	if (!g_kfas.rescue_wq) {
+		destroy_workqueue(g_kfas.wq);
+		return -ENOMEM;
+	}
 
 	INIT_WORK(&g_kfas.frame_work, kfas_frame_work_fn);
 	INIT_WORK(&g_kfas.pre_rescue_work, kfas_pre_rescue_work_fn);
@@ -520,6 +532,7 @@ static int __init kfas_init(void)
 			unregister_trace_sched_process_exit(kfas_tp_process_exit, NULL);
 		kfas_touch_exit();
 		kfas_gpu_exit();
+		destroy_workqueue(g_kfas.rescue_wq);
 		destroy_workqueue(g_kfas.wq);
 		return ret;
 	}

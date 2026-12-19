@@ -765,14 +765,41 @@ static void kfas_freq_lift_ceilings_locked(const struct kfas_mode_cfg *cfg)
 	}
 }
 
+/*
+ * Caller must hold rcu_read_lock(). Only inspect managed Tier 0/1 threads
+ * once frame pressure is already visible; the common idle path skips the
+ * task scan entirely.
+ */
+static bool kfas_crit_thread_running_rcu(void)
+{
+	struct task_struct *t;
+	u32 i;
+
+	if (g_kfas.max_crit_busy_pct < 65U && g_kfas.jank_streak < 1)
+		return false;
+
+	for (i = 0; i < g_kfas.nr_managed; i++) {
+		const struct kfas_managed_tid *m = &g_kfas.managed[i];
+
+		if (m->tier > 1 || !m->pid_ref)
+			continue;
+		t = pid_task(m->pid_ref, PIDTYPE_PID);
+		if (t && pid_alive(t) && READ_ONCE(t->__state) == TASK_RUNNING)
+			return true;
+	}
+	return false;
+}
+
 void kfas_freq_on_pre_rescue_locked(void)
 {
 	const struct kfas_mode_cfg *cfg = &g_kfas.mode_cfg[g_kfas.mode];
 	unsigned long flags;
 	u64 start_exec_ns, cur_exec_ns = 0, exec_so_far, budget_ns;
+	u64 pre_deadline_ns, now_ns;
 	pid_t start_tid;
 	u32 start_seq;
 	bool alive = false, running = false;
+	bool crit_running = false;
 	struct task_struct *t;
 
 	if (!g_kfas.freq_inited || !g_kfas.session_active ||
@@ -783,10 +810,21 @@ void kfas_freq_on_pre_rescue_locked(void)
 	start_tid = g_kfas.dq_start_tid;
 	start_exec_ns = g_kfas.dq_start_exec_ns;
 	start_seq = g_kfas.dq_start_seq;
+	pre_deadline_ns = g_kfas.dq_pre_deadline_ns;
 	raw_spin_unlock_irqrestore(&g_kfas.dq_lock, flags);
 
 	if (start_tid <= 0 || start_tid != g_kfas.render_tid ||
 	    start_seq != (u32)atomic_read(&g_kfas.frame_seq))
+		return;
+
+	/*
+	 * A queued pre-rescue work can outlive its dequeue and run after the
+	 * next frame started. Trust it only once the deadline recorded for the
+	 * current dequeue has actually passed; this keeps an old work item
+	 * from boosting the next frame too early.
+	 */
+	now_ns = ktime_get_mono_fast_ns();
+	if (!pre_deadline_ns || now_ns < pre_deadline_ns)
 		return;
 
 	/* Respect soft thermal guardrail with hysteresis */
@@ -805,6 +843,7 @@ void kfas_freq_on_pre_rescue_locked(void)
 		running = (READ_ONCE(t->__state) == TASK_RUNNING);
 		alive = true;
 	}
+	crit_running = kfas_crit_thread_running_rcu();
 	rcu_read_unlock();
 
 	if (!alive)
@@ -814,8 +853,16 @@ void kfas_freq_on_pre_rescue_locked(void)
 	exec_so_far = cur_exec_ns >= start_exec_ns ?
 		      (cur_exec_ns - start_exec_ns) : 0;
 
-	if (exec_so_far < div_u64(budget_ns * 28U, 100U) &&
-	    !(running && exec_so_far >= div_u64(budget_ns * 15U, 100U)))
+	/*
+	 * Cumulative exec time alone is not evidence of a stalled frame: a
+	 * render thread that already went to sleep waiting for GPU/queue can
+	 * still show a normal amount of prior CPU work. Require the render
+	 * thread to be runnable (or a critical worker to be runnable) before
+	 * spending the rescue boost.
+	 */
+	if (!((running &&
+	       exec_so_far >= div_u64(budget_ns * 15U, 100U)) ||
+	      crit_running))
 		return;
 
 	g_kfas.rescue_active = true;
@@ -834,7 +881,7 @@ static bool kfas_frame_cpu_busy_locked(u64 budget_ns, bool *out_render_heavy)
 	unsigned long flags;
 	u64 start_exec_ns, cur_exec_ns = 0, exec_so_far = 0;
 	pid_t start_tid;
-	u32 start_seq, cur_seq, i;
+	u32 start_seq, cur_seq;
 	bool render_heavy = false;
 	bool crit_running = false;
 	struct task_struct *t;
@@ -869,21 +916,8 @@ static bool kfas_frame_cpu_busy_locked(u64 budget_ns, bool *out_render_heavy)
 			crit_running = true;
 	}
 
-	if (!crit_running &&
-	    (g_kfas.max_crit_busy_pct >= 65U || g_kfas.jank_streak >= 1)) {
-		for (i = 0; i < g_kfas.nr_managed; i++) {
-			const struct kfas_managed_tid *m = &g_kfas.managed[i];
-
-			if (m->tier > 1 || !m->pid_ref)
-				continue;
-			t = pid_task(m->pid_ref, PIDTYPE_PID);
-			if (t && pid_alive(t) &&
-			    READ_ONCE(t->__state) == TASK_RUNNING) {
-				crit_running = true;
-				break;
-			}
-		}
-	}
+	if (!crit_running)
+		crit_running = kfas_crit_thread_running_rcu();
 	rcu_read_unlock();
 
 	if (out_render_heavy)

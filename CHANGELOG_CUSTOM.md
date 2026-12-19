@@ -38,6 +38,13 @@
   - **验证边界**：仅补丁规范检查和 Python 模拟分支回归。待授权云端构建及刷入后，通过 `status` 的 `version=1.4.1-dev` 识别新代码，复核重复挂载、退出回收、游戏与触控切换、L3/DDR 释放。尚无实机帧率或功耗结论。
   - **本轮回退**：在与本轮输出一致的工作树中，先 `git apply -R --check KFAS-1.4.1-dev-incremental.patch`，确认后反向应用同一增量补丁；保留本轮开始时的 5 文件草稿。不要混用基于干净 HEAD 的完整补丁。
 
+- **KFAS `1.4.1-dev` 续审修订（WALT 调频门控 / 触控状态机 / 游戏救帧路径）**：
+  - **WALT 调频门控**（`kernel/sched/walt/cpufreq_walt.c`）：`min_rate_limit_ns` 改为在各自 `update_lock` 下纯计算；up/down 延迟、tunables 与派生速率字段在 sysfs 写入、`waltgov_start()` 与 `waltgov_set_kfas_params()` 中统一由 `update_lock` 发布；`waltgov_fast_switch()` 返回驱动实际结果，fast-switch 失败恢复 `next_freq`/时间戳/raw 缓存并置重试；新增 `force_freq_update` 仅在实际提交成功后清除，重试时绕过同目标早退和方向限速；`waltgov_limits()` 越界校正保留 `__cpufreq_driver_target()` 返回值，non-fast 分支按实际成功的 `policy->cur` 同步 confirmed 状态，`limits_changed` 读写纳入 `update_lock`；deferred 路径新增 `deferred_seq/pending` 与 `confirmed_*`，`waltgov_work()` 通过 `work_lock` 串行、提交前按最新 limits 重新解析，成功后确认、失败按序号回滚或重试；新增 `waltgov_apply_limits()` 保留 target 返回值，关系选择与 `cpufreq_policy_apply_limits()` 一致；不调整升降频数值、温控与 FreqQoS 约束。
+  - **触控状态机**（`drivers/kfas/{kfas_touch.c,kfas_internal.h}`）：`apply_idle()` 不再清 `touch_finger_down`；新增 `touch_event_seq` 并在 BTN_TOUCH/坐标事件递增，release work 在序号未变时才清理过期 finger，新事件则重排 watchdog；UP 仅在 `was_down` 时触发；disable/exit/suspend 显式清理输入状态；新增 `touch_game_gov_active`，游戏期间关闭 `daily_sched_enable` 时由 `resume_from_game()` 按 stock 参数恢复，恢复失败保留标志并在后续恢复/挂起/关闭路径重试；stock 值沿用与 `kfas_daily.sh restore_stock` 一致的默认表（目标 SM8550 三簇）。
+  - **游戏救帧**（`drivers/kfas/{kfas_freq.c,kfas_main.c,kfas_uprobe.c,kfas_internal.h}`）：新增独立 `WQ_HIGHPRI` `rescue_wq` 承载 pre/mid rescue work；dequeue 在 `dq_lock` 内记录 `dq_pre_deadline_ns`，pre-rescue 校验 deadline、TID、`frame_seq`，要求 render 线程 `TASK_RUNNING` 且已用 ≥15% 预算，或压力条件下 managed Tier0/1 线程可运行；抽出 `kfas_crit_thread_running_rcu()` 供 mid-rescue 复用；未增加连续救帧上限；session stop 的 timer/work 取消顺序与失败清理保持。
+  - **验证**：`git diff --check` 与既有 `verify.py` 4 组 Python 分支回归通过（DCVS 注册/缓存/投票、游戏与日用挂载/退出交错、生命周期、日用过滤与 WALT 调用计数）；WALT、触控、救帧改动经 codex 多轮文本复核并获准提交，联合复核确认救帧只经 FreqQoS 触发 limits 校正、不直接清除 WALT 门控状态，触控游戏让位与恢复职责分离；未执行内核编译、刷机或实机测试，无帧率/功耗结论。
+  - **回退**：本轮在 `e18ed5f06` 之上提交；需要回退时对本次提交执行 `git revert <本次提交>`，保留上一版 `1.4.1-dev` 状态。
+
 ### 2026-12-17
 
 - **`27bfe896953d`** — 合并 `upstream/android13-5.15`，当前 `Makefile` 基线为 `5.15.227`；`b88ce549` 在 `.github/workflows/sync_upstream.yml` 增加对应上游选项。本条仅补记已有提交，未执行新的合并或构建。

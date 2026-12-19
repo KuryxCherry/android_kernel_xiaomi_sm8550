@@ -203,6 +203,7 @@ struct kfas_state {
 	struct mutex touch_mutex;
 	raw_spinlock_t touch_lock;
 	struct workqueue_struct *wq;
+	struct workqueue_struct *rescue_wq;
 	struct work_struct frame_work;
 	struct work_struct pre_rescue_work;
 	struct work_struct rescue_work;
@@ -269,6 +270,7 @@ struct kfas_state {
 	raw_spinlock_t dq_lock;
 	struct kfas_dq_slot dq_slots[KFAS_DQ_SLOTS];
 	u64 dq_start_ts_ns;
+	u64 dq_pre_deadline_ns;
 	u64 dq_start_exec_ns;
 	pid_t dq_start_tid;
 	u32 dq_start_seq;
@@ -344,9 +346,11 @@ struct kfas_state {
 	bool touch_suspended;
 	bool touch_active;
 	bool touch_finger_down;
+	bool touch_game_gov_active;
 	int touch_held_boost;
 	u64 touch_last_event_ns;
 	u64 touch_last_kick_ns;
+	u32 touch_event_seq;
 	u64 touch_activations;
 	atomic_t touch_input_devs;
 

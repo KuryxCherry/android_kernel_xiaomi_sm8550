@@ -28,6 +28,13 @@
 #define KFAS_TOUCH_WATCHDOG_MS		5000U
 #define KFAS_TOUCH_STALE_EVENT_NS	4500000000ULL
 
+static const unsigned int kfas_touch_stock_up[3] = { 500U, 500U, 500U };
+static const unsigned int kfas_touch_stock_down[3] = { 20000U, 10000U,
+						       5000U };
+static const unsigned int kfas_touch_stock_hi[3] = { 1267200U, 1555200U,
+						     1728000U };
+static const int kfas_touch_stock_rtg[3] = { 787200, 768000, 0 };
+
 static void kfas_touch_init_profiles(void)
 {
 	g_kfas.daily_profiles[KFAS_MODE_POWERSAVE] = (struct kfas_daily_profile){
@@ -89,8 +96,16 @@ static void kfas_touch_set_active_state_locked(bool active)
 
 	raw_spin_lock_irqsave(&g_kfas.touch_lock, flags);
 	g_kfas.touch_active = active;
-	if (!active)
-		g_kfas.touch_finger_down = false;
+	raw_spin_unlock_irqrestore(&g_kfas.touch_lock, flags);
+}
+
+static void kfas_touch_clear_input_locked(void)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&g_kfas.touch_lock, flags);
+	g_kfas.touch_finger_down = false;
+	g_kfas.touch_event_seq++;
 	raw_spin_unlock_irqrestore(&g_kfas.touch_lock, flags);
 }
 
@@ -220,19 +235,38 @@ static void kfas_touch_apply_game_gov_locked(void)
 	for (i = 0; i < n; i++)
 		ops->set_cluster_gov_params(g_kfas.clusters[i].policy_cpu,
 					    2000U, 2000U, 0U, -1);
+	g_kfas.touch_game_gov_active = true;
+}
+
+static bool kfas_touch_restore_stock_gov_locked(void)
+{
+	const struct kfas_walt_ops *ops = smp_load_acquire(&g_kfas.walt_ops);
+	bool restored = true;
+	u32 i, n;
+
+	if (!smp_load_acquire(&g_kfas.freq_inited) ||
+	    !ops || !ops->set_cluster_gov_params)
+		return false;
+
+	n = min_t(u32, g_kfas.nr_clusters, 3U);
+	for (i = 0; i < n; i++) {
+		if (ops->set_cluster_gov_params(g_kfas.clusters[i].policy_cpu,
+						kfas_touch_stock_up[i],
+						kfas_touch_stock_down[i],
+						kfas_touch_stock_hi[i],
+						kfas_touch_stock_rtg[i]))
+			restored = false;
+	}
+	return restored;
 }
 
 static void kfas_touch_release_all_locked(bool restore_stock_gov)
 {
-	static const unsigned int stock_up[3] = { 500U, 500U, 500U };
-	static const unsigned int stock_down[3] = { 20000U, 10000U, 5000U };
-	static const unsigned int stock_hi[3] = { 1267200U, 1555200U, 1728000U };
-	static const int stock_rtg[3] = { 787200, 768000, 0 };
-	const struct kfas_walt_ops *ops = smp_load_acquire(&g_kfas.walt_ops);
 	u32 i, n;
 
 	kfas_touch_set_boost_locked(0);
 	kfas_touch_set_active_state_locked(false);
+	kfas_touch_clear_input_locked();
 
 	if (!smp_load_acquire(&g_kfas.freq_inited))
 		return;
@@ -243,11 +277,10 @@ static void kfas_touch_release_all_locked(bool restore_stock_gov)
 
 		kfas_touch_update_cluster_qos(cl, FREQ_QOS_MIN_DEFAULT_VALUE,
 					      FREQ_QOS_MAX_DEFAULT_VALUE);
-		if (restore_stock_gov && ops && ops->set_cluster_gov_params)
-			ops->set_cluster_gov_params(cl->policy_cpu,
-						    stock_up[i], stock_down[i],
-						    stock_hi[i], stock_rtg[i]);
 	}
+	if (restore_stock_gov &&
+	    kfas_touch_restore_stock_gov_locked())
+		g_kfas.touch_game_gov_active = false;
 }
 
 static void kfas_touch_work_fn(struct work_struct *work)
@@ -286,6 +319,7 @@ static void kfas_touch_release_work_fn(struct work_struct *work)
 	unsigned long flags;
 	bool finger_down;
 	u64 last_ns, now_ns;
+	u32 event_seq;
 	u32 hold_ms;
 
 	mutex_lock(&g_kfas.touch_mutex);
@@ -299,6 +333,7 @@ static void kfas_touch_release_work_fn(struct work_struct *work)
 	raw_spin_lock_irqsave(&g_kfas.touch_lock, flags);
 	finger_down = g_kfas.touch_finger_down;
 	last_ns = g_kfas.touch_last_event_ns;
+	event_seq = g_kfas.touch_event_seq;
 	raw_spin_unlock_irqrestore(&g_kfas.touch_lock, flags);
 
 	now_ns = ktime_get_mono_fast_ns();
@@ -314,6 +349,38 @@ static void kfas_touch_release_work_fn(struct work_struct *work)
 								KFAS_TOUCH_WATCHDOG_MS)));
 		mutex_unlock(&g_kfas.touch_mutex);
 		return;
+	}
+
+	if (finger_down) {
+		bool new_event;
+
+		/*
+		 * Stuck finger_down (lost UP or backwards fast clock): clear it
+		 * only when no newer input event arrived. If input did arrive,
+		 * leave the new state alone and reschedule instead of applying
+		 * an idle transition over it.
+		 */
+		raw_spin_lock_irqsave(&g_kfas.touch_lock, flags);
+		new_event = g_kfas.touch_event_seq != event_seq;
+		if (!new_event) {
+			g_kfas.touch_finger_down = false;
+			g_kfas.touch_event_seq++;
+		}
+		raw_spin_unlock_irqrestore(&g_kfas.touch_lock, flags);
+
+		if (new_event) {
+			hold_ms = clamp_t(u32,
+					  READ_ONCE(g_kfas.daily_sched_hold_ms),
+					  200U, 5000U);
+			if (g_kfas.wq)
+				mod_delayed_work(g_kfas.wq,
+						 &g_kfas.touch_release_work,
+						 msecs_to_jiffies(max_t(u32,
+									hold_ms * 2U,
+									KFAS_TOUCH_WATCHDOG_MS)));
+			mutex_unlock(&g_kfas.touch_mutex);
+			return;
+		}
 	}
 
 	if (g_kfas.touch_active)
@@ -347,13 +414,14 @@ static void kfas_touch_input_event(struct input_handle *handle,
 		was_down = g_kfas.touch_finger_down;
 		g_kfas.touch_finger_down = down;
 		g_kfas.touch_last_event_ns = now_ns;
+		g_kfas.touch_event_seq++;
 		if (down && (!g_kfas.touch_active || !was_down ||
 			     (now_ns >= g_kfas.touch_last_kick_ns &&
 			      now_ns - g_kfas.touch_last_kick_ns >=
 			      KFAS_TOUCH_KICK_INTERVAL_NS))) {
 			g_kfas.touch_last_kick_ns = now_ns;
 			should_kick = true;
-		} else if (!down && (was_down || g_kfas.touch_active)) {
+		} else if (!down && was_down) {
 			should_kick = true;
 		}
 		raw_spin_unlock_irqrestore(&g_kfas.touch_lock, flags);
@@ -368,6 +436,7 @@ static void kfas_touch_input_event(struct input_handle *handle,
 		now_ns = ktime_get_mono_fast_ns();
 		raw_spin_lock_irqsave(&g_kfas.touch_lock, flags);
 		g_kfas.touch_last_event_ns = now_ns;
+		g_kfas.touch_event_seq++;
 		if (!g_kfas.touch_active ||
 		    (now_ns >= g_kfas.touch_last_kick_ns &&
 		     now_ns - g_kfas.touch_last_kick_ns >=
@@ -470,8 +539,13 @@ void kfas_touch_suspend_for_game(void)
 	mutex_lock(&g_kfas.touch_mutex);
 	apply_game_gov = READ_ONCE(g_kfas.daily_sched_enable);
 	kfas_touch_release_all_locked(false);
-	if (apply_game_gov)
+	if (apply_game_gov) {
+		g_kfas.touch_game_gov_active = false;
 		kfas_touch_apply_game_gov_locked();
+	} else if (g_kfas.touch_game_gov_active &&
+		   kfas_touch_restore_stock_gov_locked()) {
+		g_kfas.touch_game_gov_active = false;
+	}
 	mutex_unlock(&g_kfas.touch_mutex);
 }
 
@@ -479,8 +553,13 @@ void kfas_touch_resume_from_game(void)
 {
 	mutex_lock(&g_kfas.touch_mutex);
 	WRITE_ONCE(g_kfas.touch_suspended, false);
-	if (READ_ONCE(g_kfas.daily_sched_enable))
+	if (READ_ONCE(g_kfas.daily_sched_enable)) {
 		kfas_touch_apply_idle_locked();
+		g_kfas.touch_game_gov_active = false;
+	} else if (g_kfas.touch_game_gov_active &&
+		   kfas_touch_restore_stock_gov_locked()) {
+		g_kfas.touch_game_gov_active = false;
+	}
 	mutex_unlock(&g_kfas.touch_mutex);
 }
 
@@ -597,6 +676,7 @@ void kfas_touch_init(void)
 	WRITE_ONCE(g_kfas.daily_sched_enable, false);
 	g_kfas.daily_sched_mode = KFAS_MODE_POWERSAVE;
 	WRITE_ONCE(g_kfas.daily_sched_hold_ms, 1500U);
+	g_kfas.touch_event_seq = 0;
 	atomic_set(&g_kfas.touch_input_devs, 0);
 
 #if IS_ENABLED(CONFIG_INPUT)

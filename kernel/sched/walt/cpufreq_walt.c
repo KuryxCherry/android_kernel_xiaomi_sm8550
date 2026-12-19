@@ -53,6 +53,11 @@ struct waltgov_policy {
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
 	unsigned int		driving_cpu;
+	unsigned int		confirmed_next_freq;
+	u64			confirmed_update_time;
+	unsigned int		deferred_freq;
+	u32			deferred_seq;
+	bool			deferred_pending;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct	irq_work	irq_work;
@@ -63,6 +68,7 @@ struct waltgov_policy {
 
 	bool			limits_changed;
 	bool			need_freq_update;
+	bool			force_freq_update;
 };
 
 struct waltgov_cpu {
@@ -131,12 +137,12 @@ static void __waltgov_update_next_freq(struct waltgov_policy *wg_policy,
 
 static bool waltgov_update_next_freq(struct waltgov_policy *wg_policy, u64 time,
 					unsigned int next_freq,
-					unsigned int raw_freq)
+					unsigned int raw_freq, bool force)
 {
-	if (wg_policy->next_freq == next_freq)
+	if (!force && wg_policy->next_freq == next_freq)
 		return false;
 
-	if (waltgov_up_down_rate_limit(wg_policy, time, next_freq)) {
+	if (!force && waltgov_up_down_rate_limit(wg_policy, time, next_freq)) {
 		wg_policy->cached_raw_freq = 0;
 		return false;
 	}
@@ -196,18 +202,22 @@ static void waltgov_calc_avg_cap(struct waltgov_policy *wg_policy, u64 curr_ws,
 	wg_policy->last_ws = curr_ws;
 }
 
-static void waltgov_fast_switch(struct waltgov_policy *wg_policy, u64 time,
-			      unsigned int next_freq)
+static unsigned int waltgov_fast_switch(struct waltgov_policy *wg_policy,
+					u64 time, unsigned int next_freq)
 {
 	struct cpufreq_policy *policy = wg_policy->policy;
 
 	waltgov_track_cycles(wg_policy, wg_policy->policy->cur, time);
-	cpufreq_driver_fast_switch(policy, next_freq);
+	return cpufreq_driver_fast_switch(policy, next_freq);
 }
 
 static void waltgov_deferred_update(struct waltgov_policy *wg_policy, u64 time,
 				  unsigned int next_freq)
 {
+	lockdep_assert_held(&wg_policy->update_lock);
+	wg_policy->deferred_freq = next_freq;
+	wg_policy->deferred_seq++;
+	wg_policy->deferred_pending = true;
 	walt_irq_work_queue(&wg_policy->irq_work);
 }
 
@@ -247,6 +257,7 @@ static unsigned int get_next_freq(struct waltgov_policy *wg_policy,
 	struct cpufreq_policy *policy = wg_policy->policy;
 	unsigned int freq, raw_freq, final_freq;
 	struct waltgov_cpu *wg_driv_cpu = &per_cpu(waltgov_cpu, wg_policy->driving_cpu);
+	bool force_update = wg_policy->force_freq_update;
 
 	raw_freq = walt_map_util_freq(util, wg_policy, max, wg_driv_cpu->cpu);
 	freq = raw_freq;
@@ -266,14 +277,15 @@ static unsigned int get_next_freq(struct waltgov_policy *wg_policy,
 				wg_driv_cpu->cpu, wg_driv_cpu->reasons);
 
 	if (wg_policy->cached_raw_freq && freq == wg_policy->cached_raw_freq &&
-		!wg_policy->need_freq_update)
+		!wg_policy->need_freq_update && !force_update)
 		return 0;
 
 	wg_policy->need_freq_update = false;
 
 	final_freq = cpufreq_driver_resolve_freq(policy, freq);
 
-	if (!waltgov_update_next_freq(wg_policy, time, final_freq, freq))
+	if (!waltgov_update_next_freq(wg_policy, time, final_freq, freq,
+				      force_update))
 		return 0;
 
 	return final_freq;
@@ -412,7 +424,8 @@ static void waltgov_update_freq(struct waltgov_callback *cb, u64 time,
 	struct waltgov_cpu *wg_cpu = container_of(cb, struct waltgov_cpu, cb);
 	struct waltgov_policy *wg_policy = wg_cpu->wg_policy;
 	unsigned long hs_util, rtg_boost_util;
-	unsigned int next_f;
+	unsigned int next_f, old_next_freq;
+	u64 old_update_time;
 
 	if (!wg_policy->tunables->pl && flags & WALT_CPUFREQ_PL)
 		return;
@@ -442,15 +455,29 @@ static void waltgov_update_freq(struct waltgov_callback *cb, u64 time,
 
 	if (waltgov_should_update_freq(wg_policy, time) &&
 	    !(flags & WALT_CPUFREQ_CONTINUE)) {
+		old_next_freq = wg_policy->next_freq;
+		old_update_time = wg_policy->last_freq_update_time;
 		next_f = waltgov_next_freq_shared(wg_cpu, time);
 
 		if (!next_f)
 			goto out;
 
-		if (wg_policy->policy->fast_switch_enabled)
-			waltgov_fast_switch(wg_policy, time, next_f);
-		else
+		if (wg_policy->policy->fast_switch_enabled) {
+			if (!waltgov_fast_switch(wg_policy, time, next_f)) {
+				wg_policy->next_freq = old_next_freq;
+				wg_policy->last_freq_update_time =
+					old_update_time;
+				wg_policy->cached_raw_freq = 0;
+				wg_policy->need_freq_update = true;
+				wg_policy->force_freq_update = true;
+			} else {
+				wg_policy->confirmed_next_freq = next_f;
+				wg_policy->confirmed_update_time = time;
+				wg_policy->force_freq_update = false;
+			}
+		} else {
 			waltgov_deferred_update(wg_policy, time, next_f);
+		}
 	}
 
 out:
@@ -460,18 +487,52 @@ out:
 static void waltgov_work(struct kthread_work *work)
 {
 	struct waltgov_policy *wg_policy = container_of(work, struct waltgov_policy, work);
-	unsigned int freq;
+	unsigned int freq, seq;
 	unsigned long flags;
+	u64 now;
+	int ret;
+	bool pending;
 
 	raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
-	freq = wg_policy->next_freq;
-	waltgov_track_cycles(wg_policy, wg_policy->policy->cur,
-			   walt_sched_clock());
+	pending = wg_policy->deferred_pending;
+	freq = wg_policy->deferred_freq;
+	seq = wg_policy->deferred_seq;
+	if (pending)
+		waltgov_track_cycles(wg_policy, wg_policy->policy->cur,
+				   walt_sched_clock());
 	raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 
+	if (!pending)
+		return;
+
 	mutex_lock(&wg_policy->work_lock);
-	__cpufreq_driver_target(wg_policy->policy, freq, CPUFREQ_RELATION_L);
+	freq = cpufreq_driver_resolve_freq(wg_policy->policy, freq);
+	ret = __cpufreq_driver_target(wg_policy->policy, freq,
+				      CPUFREQ_RELATION_L);
 	mutex_unlock(&wg_policy->work_lock);
+
+	raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+	if (wg_policy->deferred_seq == seq) {
+		if (!ret) {
+			now = walt_sched_clock();
+			wg_policy->next_freq = freq;
+			wg_policy->last_freq_update_time = now;
+			wg_policy->confirmed_next_freq = freq;
+			wg_policy->confirmed_update_time = now;
+			wg_policy->need_freq_update = false;
+			wg_policy->force_freq_update = false;
+		} else {
+			wg_policy->next_freq =
+				wg_policy->confirmed_next_freq;
+			wg_policy->last_freq_update_time =
+				wg_policy->confirmed_update_time;
+			wg_policy->cached_raw_freq = 0;
+			wg_policy->need_freq_update = true;
+			wg_policy->force_freq_update = true;
+		}
+		wg_policy->deferred_pending = false;
+	}
+	raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 }
 
 static void waltgov_irq_work(struct irq_work *irq_work)
@@ -490,14 +551,11 @@ static inline struct waltgov_tunables *to_waltgov_tunables(struct gov_attr_set *
 	return container_of(attr_set, struct waltgov_tunables, attr_set);
 }
 
-static DEFINE_MUTEX(min_rate_lock);
-
+/* Caller must hold wg_policy->update_lock. */
 static void update_min_rate_limit_ns(struct waltgov_policy *wg_policy)
 {
-	mutex_lock(&min_rate_lock);
 	wg_policy->min_rate_limit_ns = min(wg_policy->up_rate_delay_ns,
 					   wg_policy->down_rate_delay_ns);
-	mutex_unlock(&min_rate_lock);
 }
 
 static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
@@ -520,15 +578,18 @@ static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
 	struct waltgov_policy *wg_policy;
 	unsigned int rate_limit_us;
+	unsigned long flags;
 
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->up_rate_limit_us = rate_limit_us;
-
 	list_for_each_entry(wg_policy, &attr_set->policy_list, tunables_hook) {
-		wg_policy->up_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
+		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+		tunables->up_rate_limit_us = rate_limit_us;
+		wg_policy->up_rate_delay_ns =
+			(s64)rate_limit_us * NSEC_PER_USEC;
 		update_min_rate_limit_ns(wg_policy);
+		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 	}
 
 	return count;
@@ -540,15 +601,18 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
 	struct waltgov_policy *wg_policy;
 	unsigned int rate_limit_us;
+	unsigned long flags;
 
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->down_rate_limit_us = rate_limit_us;
-
 	list_for_each_entry(wg_policy, &attr_set->policy_list, tunables_hook) {
-		wg_policy->down_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
+		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+		tunables->down_rate_limit_us = rate_limit_us;
+		wg_policy->down_rate_delay_ns =
+			(s64)rate_limit_us * NSEC_PER_USEC;
 		update_min_rate_limit_ns(wg_policy);
+		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 	}
 
 	return count;
@@ -596,9 +660,9 @@ static ssize_t hispeed_freq_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
 
-	tunables->hispeed_freq = val;
 	list_for_each_entry(wg_policy, &attr_set->policy_list, tunables_hook) {
 		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+		tunables->hispeed_freq = val;
 		hs_util = target_util(wg_policy,
 					wg_policy->tunables->hispeed_freq);
 		wg_policy->hispeed_util = hs_util;
@@ -627,9 +691,9 @@ static ssize_t rtg_boost_freq_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
 
-	tunables->rtg_boost_freq = val;
 	list_for_each_entry(wg_policy, &attr_set->policy_list, tunables_hook) {
 		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+		tunables->rtg_boost_freq = val;
 		rtg_boost_util = target_util(wg_policy,
 					  wg_policy->tunables->rtg_boost_freq);
 		wg_policy->rtg_boost_util = rtg_boost_util;
@@ -1074,16 +1138,25 @@ static int waltgov_start(struct cpufreq_policy *policy)
 {
 	struct waltgov_policy *wg_policy = policy->governor_data;
 	unsigned int cpu;
+	unsigned long flags;
 
+	raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
 	wg_policy->up_rate_delay_ns =
 		wg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
 	wg_policy->down_rate_delay_ns =
 		wg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
 	update_min_rate_limit_ns(wg_policy);
+	raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 	wg_policy->last_freq_update_time	= 0;
 	wg_policy->next_freq			= 0;
+	wg_policy->confirmed_next_freq		= policy->cur;
+	wg_policy->confirmed_update_time	= walt_sched_clock();
+	wg_policy->deferred_freq		= 0;
+	wg_policy->deferred_seq			= 0;
+	wg_policy->deferred_pending		= false;
 	wg_policy->limits_changed		= false;
 	wg_policy->need_freq_update		= false;
+	wg_policy->force_freq_update		= false;
 	wg_policy->cached_raw_freq		= 0;
 
 	for_each_cpu(cpu, policy->cpus) {
@@ -1119,19 +1192,69 @@ static void waltgov_stop(struct cpufreq_policy *policy)
 	}
 }
 
+/* Same clamp as cpufreq_policy_apply_limits(), but keep target result. */
+static int waltgov_apply_limits(struct cpufreq_policy *policy)
+{
+	unsigned int cur = READ_ONCE(policy->cur);
+
+	if (policy->max < cur)
+		return __cpufreq_driver_target(policy, policy->max,
+					       CPUFREQ_RELATION_H);
+	if (policy->min > cur)
+		return __cpufreq_driver_target(policy, policy->min,
+					       CPUFREQ_RELATION_L);
+	return 0;
+}
+
 static void waltgov_limits(struct cpufreq_policy *policy)
 {
 	struct waltgov_policy *wg_policy = policy->governor_data;
 	unsigned long flags, now;
 	unsigned int freq, final_freq;
+	unsigned int old_next_freq;
+	unsigned int cur_before, cur_after;
+	u64 old_update_time;
+	bool out_of_limits;
+	int ret;
 
 	if (!policy->fast_switch_enabled) {
 		mutex_lock(&wg_policy->work_lock);
 		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
 		waltgov_track_cycles(wg_policy, wg_policy->policy->cur,
 				   walt_sched_clock());
+		if (wg_policy->deferred_pending) {
+			wg_policy->deferred_pending = false;
+			wg_policy->deferred_seq++;
+			wg_policy->next_freq =
+				wg_policy->confirmed_next_freq;
+			wg_policy->last_freq_update_time =
+				wg_policy->confirmed_update_time;
+			wg_policy->cached_raw_freq = 0;
+		}
+		cur_before = READ_ONCE(policy->cur);
 		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
-		cpufreq_policy_apply_limits(policy);
+		ret = waltgov_apply_limits(policy);
+		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+		cur_after = READ_ONCE(policy->cur);
+		wg_policy->limits_changed = true;
+		wg_policy->need_freq_update = true;
+		if (!ret && cur_after != cur_before) {
+			u64 cur_now = walt_sched_clock();
+
+			wg_policy->next_freq = cur_after;
+			wg_policy->last_freq_update_time = cur_now;
+			wg_policy->confirmed_next_freq = cur_after;
+			wg_policy->confirmed_update_time = cur_now;
+			wg_policy->cached_raw_freq = 0;
+		} else if (ret) {
+			wg_policy->cached_raw_freq = 0;
+			wg_policy->force_freq_update = true;
+		}
+		if (cur_after > policy->max || cur_after < policy->min) {
+			wg_policy->cached_raw_freq = 0;
+			wg_policy->force_freq_update = true;
+		}
+		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 		mutex_unlock(&wg_policy->work_lock);
 	} else {
 		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
@@ -1143,16 +1266,29 @@ static void waltgov_limits(struct cpufreq_policy *policy)
 		 * to do any sort of additional validation here.
 		 */
 		final_freq = cpufreq_driver_resolve_freq(policy, freq);
+		out_of_limits = policy->cur > policy->max ||
+				policy->cur < policy->min;
 
-		if (wg_policy->next_freq != final_freq) {
+		if (out_of_limits || wg_policy->next_freq != final_freq) {
+			old_next_freq = wg_policy->next_freq;
+			old_update_time = wg_policy->last_freq_update_time;
 			__waltgov_update_next_freq(wg_policy, now, final_freq,
 						   final_freq);
-			waltgov_fast_switch(wg_policy, now, final_freq);
+			if (!waltgov_fast_switch(wg_policy, now, final_freq)) {
+				wg_policy->next_freq = old_next_freq;
+				wg_policy->last_freq_update_time =
+					old_update_time;
+				wg_policy->cached_raw_freq = 0;
+				wg_policy->need_freq_update = true;
+				wg_policy->force_freq_update = true;
+			} else {
+				wg_policy->confirmed_next_freq = final_freq;
+				wg_policy->confirmed_update_time = now;
+			}
 		}
+		wg_policy->limits_changed = true;
 		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 	}
-
-	wg_policy->limits_changed = true;
 }
 
 static struct cpufreq_governor walt_gov = {
@@ -1191,15 +1327,14 @@ int waltgov_set_kfas_params(unsigned int cpu, unsigned int up_us,
 		tunables = wg_policy->tunables;
 		if (tunables) {
 			valid = true;
+			raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
+			wg_policy->up_rate_delay_ns =
+				(s64)up_us * NSEC_PER_USEC;
+			wg_policy->down_rate_delay_ns =
+				(s64)down_us * NSEC_PER_USEC;
+			update_min_rate_limit_ns(wg_policy);
 			tunables->up_rate_limit_us = up_us;
 			tunables->down_rate_limit_us = down_us;
-			wg_policy->up_rate_delay_ns =
-				(u64)up_us * NSEC_PER_USEC;
-			wg_policy->down_rate_delay_ns =
-				(u64)down_us * NSEC_PER_USEC;
-			update_min_rate_limit_ns(wg_policy);
-
-			raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
 			tunables->hispeed_freq = hispeed_freq;
 			wg_policy->hispeed_util =
 				target_util(wg_policy, tunables->hispeed_freq);
