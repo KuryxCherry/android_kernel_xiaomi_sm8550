@@ -14,8 +14,11 @@ KFAS_DAILY_EN="$KFAS_DIR/daily_enable"
 DAILY_SCHED_FLAG="/dev/.kfas_daily_sched"
 DAILY_MODE_FLAG="/dev/.kfas_daily_mode"
 ERRLOG="/sdcard/Android/kfas/kfas_error.log"
-WATCHER_LOCK="/dev/.kfas_watcher.lock"
+WATCHER_LOCK_FILE="/dev/.kfas_watcher.flock"
+WATCHER_PID_FILE="/dev/.kfas_watcher.pid"
 WATCHER_LOCKED=0
+WATCHER_CLEANED=0
+WATCHER_LOCK_ERROR=""
 
 CUR_KIND=""
 CUR_PKG=""
@@ -48,42 +51,44 @@ CLEAN_ERR=""
 SYNC_REASON=""
 
 cleanup_watcher() {
+    [ "$WATCHER_CLEANED" = "1" ] && return 0
+    WATCHER_CLEANED=1
     [ -n "$LPID" ] && kill "$LPID" 2>/dev/null
     [ -n "$FIFO" ] && rm -f "$FIFO" 2>/dev/null
     [ -n "$CFG_STAMP" ] && rm -f "$CFG_STAMP" 2>/dev/null
-    if [ -f "$WATCHER_LOCK/pid" ] && [ "$(cat "$WATCHER_LOCK/pid" 2>/dev/null)" = "$$" ]; then
-        rm -rf "$WATCHER_LOCK" 2>/dev/null
+    if [ -f "$WATCHER_PID_FILE" ] && [ "$(cat "$WATCHER_PID_FILE" 2>/dev/null)" = "$$" ]; then
+        rm -f "$WATCHER_PID_FILE" 2>/dev/null
     fi
-    exit 0
+    [ "$WATCHER_LOCKED" = "1" ] && exec 9>&-
 }
-trap cleanup_watcher INT TERM HUP EXIT
+trap cleanup_watcher EXIT
+trap 'cleanup_watcher; exit 1' INT TERM HUP
 
 log_err() {
     [ -d /sdcard/Android/kfas ] && echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$ERRLOG" 2>/dev/null
 }
 
 acquire_watcher_lock() {
-    if mkdir "$WATCHER_LOCK" 2>/dev/null; then
-        printf '%s\n' "$$" > "$WATCHER_LOCK/pid" 2>/dev/null || { rm -rf "$WATCHER_LOCK" 2>/dev/null; return 1; }
+    command -v flock >/dev/null 2>&1 || return 2
+    if ! ( exec 9<>"$WATCHER_LOCK_FILE" ) 2>/dev/null; then
+        return 2
+    fi
+    exec 9<>"$WATCHER_LOCK_FILE" || return 2
+    _fl_err="/dev/.kfas_flock_watcher.$$"
+    flock -n 0 <&9 2>"$_fl_err"
+    _fl_rc=$?
+    _fl_msg=$(cat "$_fl_err" 2>/dev/null)
+    rm -f "$_fl_err" 2>/dev/null
+    if [ "$_fl_rc" = "0" ]; then
         return 0
     fi
-    _wlpid=$(cat "$WATCHER_LOCK/pid" 2>/dev/null)
-    if [ -z "$_wlpid" ]; then
-        sleep 0.1
-        _wlpid=$(cat "$WATCHER_LOCK/pid" 2>/dev/null)
+    exec 9>&-
+    if [ "$_fl_rc" = "1" ] && [ -z "$_fl_msg" ]; then
+        return 1
     fi
-    if [ -n "$_wlpid" ] && kill -0 "$_wlpid" 2>/dev/null; then
-        _wlcmd=$(tr '\0' ' ' < "/proc/$_wlpid/cmdline" 2>/dev/null)
-        case "$_wlcmd" in
-            *kfas_watcher.sh*) return 1 ;;
-        esac
-    fi
-    rm -rf "$WATCHER_LOCK" 2>/dev/null
-    if mkdir "$WATCHER_LOCK" 2>/dev/null; then
-        printf '%s\n' "$$" > "$WATCHER_LOCK/pid" 2>/dev/null || { rm -rf "$WATCHER_LOCK" 2>/dev/null; return 1; }
-        return 0
-    fi
-    return 1
+    WATCHER_LOCK_ERROR="$_fl_msg"
+    [ -n "$_fl_msg" ] && printf '%s\n' "$_fl_msg" >&2
+    return 2
 }
 
 trim_str() {
@@ -855,8 +860,21 @@ make_event_fifo() {
 
 while true; do
     if [ "$WATCHER_LOCKED" = "0" ]; then
-        acquire_watcher_lock || exit 0
+        acquire_watcher_lock
+        _watcher_lock_rc=$?
+        if [ "$_watcher_lock_rc" = "1" ]; then
+            exit 0
+        fi
+        if [ "$_watcher_lock_rc" != "0" ]; then
+            if [ -n "$WATCHER_LOCK_ERROR" ]; then
+                log_err "watcher: failed to acquire single-instance lock (rc=$_watcher_lock_rc): $WATCHER_LOCK_ERROR"
+            else
+                log_err "watcher: failed to acquire single-instance lock (rc=$_watcher_lock_rc)"
+            fi
+            exit 1
+        fi
         WATCHER_LOCKED=1
+        printf '%s\n' "$$" > "$WATCHER_PID_FILE" 2>/dev/null || log_err "watcher: failed to write pid file"
     fi
     [ -d "$KFAS_DIR" ] || { sleep 5; continue; }
 
@@ -868,7 +886,7 @@ while true; do
     logcat -b events -v brief -T 1 -s \
         wm_set_resumed_activity:I \
         wm_resumed_activity:I \
-        screen_toggled:I > "$FIFO" 2>/dev/null &
+        screen_toggled:I > "$FIFO" 2>/dev/null 9>&- &
     LPID=$!
 
     exec 3<"$FIFO"

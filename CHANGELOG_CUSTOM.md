@@ -68,9 +68,10 @@
   - **内容**：
     - `customize.sh` 请求 KernelSU 热安装（`MODULE_HOT_INSTALL_REQUEST=true`、`MODULE_HOT_RUN_SCRIPT=hotinstall.sh`）；从旧版升级时由 KernelSU 替换活动模块并立即运行 `hotinstall.sh`，新版脚本和 WebUI 无需重启即可使用；不支持热安装的环境仍走常规重启流程。
     - 启动服务与手动/安装期热重载共用 `kfas_reload.sh`；缺少 KFAS 内核接口时，开机路径恢复原有初始化：创建用户配置与日用标志、应用日用基线、记录 sysfs 缺失并以 0 正常退出；热重载路径则返回错误。热重载保留游戏名单、调度档位、调参配置与当前 `daily_enable`，开机路径继续将 `daily_enable` 归零。
-    - watcher 增加 `/dev/.kfas_watcher.lock` 单实例锁；热重载与 `kfas_ctl` 的 start/stop/restart 共享 `/dev/.kfas_reload.lock` 互斥；`start-watcher` 启动后检查存活并最多重试 3 次，`stop-watcher` 等待退出并可升级为 kill -9，重载中断/失败由 trap 恢复 watcher。
+    - watcher 单实例锁及 `kfas_ctl`/`kfas_reload` 互斥统一使用 `flock`（`exec 9<>` 配合 `flock -n 0 <&9`，规避 Android shell 不继承 FD 的问题），锁文件为 `/dev/.kfas_reload.flock` / `/dev/.kfas_watcher.flock`；缺少 `flock` 或锁文件打开失败时保留错误信息并非零退出。watcher 进程按 `/proc/$pid/cmdline` 的解释器与完整脚本路径识别，不误杀 `tail -f .../kfas_watcher.sh` 等同名参数进程，并兼容 v1.6.2 无 PID 锁升级；watcher 清理只执行一次且保留原退出码，重复启动与锁初始化失败区分处理；`stop-watcher` 失败时保留存活实例 FIFO，`restart-watcher` 中断由退出恢复机制恢复单实例。
+    - `kfas_ctl.sh` 的 `start-watcher` 启动前清除继承的 `KFAS_INTERNAL_LOCK` 并关闭 flock FD9；清理阶段启动 watcher 前恢复默认信号处理，避免子进程继承忽略的 TERM/INT/HUP；`start-watcher` 启动后检查存活并最多重试 3 次；`apply-saved` 累计实际写入失败、记录对应配置键并最终返回非零，仍跳过旧内核缺失的可选节点。
     - WebUI 设置页保留“热重载模块”按钮，热重载调用超时 30 秒；探针/启动失败、锁冲突等返回非 0 并将原因显示在错误提示中。
-  - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；既有 watcher 隔离断言 84 项、主循环集成测试 3 项通过；热重载状态/锁/开机兼容测试 43 项、`kfas_ctl` 启动存活与单实例测试 16 项、实际脚本热重载集成测试 11 项全部通过；`node --check` 校验 WebUI 内联脚本通过；`customize.sh` 热安装声明与 `hotinstall.sh` 成功/失败路径已验证。待 Codex 复核；真机未部署。
+  - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；既有 watcher 隔离断言 84 项、主循环集成测试 3 项通过；热重载状态/锁/开机兼容/混合 shell 并发/错误可见性/flock 70 故障测试 56 项、`kfas_ctl` 启动存活/单实例/同名参数进程/重启中断/恢复后再次停止/flock 70 故障测试 30 项、实际脚本热重载集成测试 11 项、停止期间 TERM 恢复与连续重载测试 7 项、`apply-saved` 首项失败但末项成功测试 6 项、watcher 混合 shell 并发/失效锁/SIGKILL 重启/锁失败/flock 70 故障测试 14 项、模拟 KernelSU 热安装升级链测试 11 项全部通过；`node --check` 校验 WebUI 内联脚本通过；`customize.sh` 热安装声明与 `hotinstall.sh` 成功/失败路径已验证。待 Codex 复核；真机未部署。
   - **回退**：回退本项改动即可移除热重载/热安装入口并恢复原启动服务实现。
 
 ### 2026-12-17

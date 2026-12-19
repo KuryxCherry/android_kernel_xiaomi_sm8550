@@ -7,11 +7,12 @@ KFAS_DIR="/sys/kernel/kfas"
 USER_DIR="/sdcard/Android/kfas"
 ERRLOG="$USER_DIR/kfas_error.log"
 TUNING_CONF="$USER_DIR/tuning.conf"
-LOCK_DIR="/dev/.kfas_reload.lock"
+LOCK_FILE="/dev/.kfas_reload.flock"
 WATCHER_STOPPED=0
 WARNINGS=0
 ERRORS=""
 LOCK_HELD=0
+STOP_PID=""
 
 case "$MODE" in
     boot|hot) ;;
@@ -34,42 +35,45 @@ note_warning() {
 }
 
 lock_acquire() {
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || { rm -rf "$LOCK_DIR" 2>/dev/null; return 1; }
+    command -v flock >/dev/null 2>&1 || return 2
+    if ! ( exec 9<>"$LOCK_FILE" ) 2>/dev/null; then
+        echo "failed to open KFAS reload lock: $LOCK_FILE" >&2
+        return 2
+    fi
+    exec 9<>"$LOCK_FILE" || return 2
+    _fl_err="/dev/.kfas_flock_reload.$$"
+    flock -n 0 <&9 2>"$_fl_err"
+    _fl_rc=$?
+    _fl_msg=$(cat "$_fl_err" 2>/dev/null)
+    rm -f "$_fl_err" 2>/dev/null
+    if [ "$_fl_rc" = "0" ]; then
         LOCK_HELD=1
         return 0
     fi
-    _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-    if [ -z "$_rlpid" ]; then
-        sleep 0.1
-        _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    exec 9>&-
+    if [ "$_fl_rc" = "1" ] && [ -z "$_fl_msg" ]; then
+        return 1
     fi
-    if [ -n "$_rlpid" ] && kill -0 "$_rlpid" 2>/dev/null; then
-        _rlcmd=$(tr '\0' ' ' < "/proc/$_rlpid/cmdline" 2>/dev/null)
-        case "$_rlcmd" in
-            *kfas_reload.sh*|*kfas_ctl.sh*) return 1 ;;
-        esac
-    fi
-    rm -rf "$LOCK_DIR" 2>/dev/null
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || { rm -rf "$LOCK_DIR" 2>/dev/null; return 1; }
-        LOCK_HELD=1
-        return 0
-    fi
-    return 1
+    [ -n "$_fl_msg" ] && printf '%s\n' "$_fl_msg" >&2
+    return 2
 }
 
 lock_release() {
     if [ "$LOCK_HELD" = "1" ]; then
-        _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-        [ "$_rlpid" = "$$" ] && rm -rf "$LOCK_DIR" 2>/dev/null
+        exec 9>&-
         LOCK_HELD=0
     fi
 }
 
 cleanup_reload() {
     _code=$?
+    trap '' INT TERM HUP
+    if [ -n "$STOP_PID" ]; then
+        wait "$STOP_PID" 2>/dev/null || true
+        STOP_PID=""
+    fi
     if [ "$WATCHER_STOPPED" = "1" ]; then
+        trap - INT TERM HUP
         if KFAS_INTERNAL_LOCK=1 sh "$MODDIR/kfas_ctl.sh" start-watcher >/dev/null 2>&1; then
             WATCHER_STOPPED=0
         else
@@ -82,7 +86,16 @@ cleanup_reload() {
 }
 
 trap 'exit 1' INT TERM HUP
-lock_acquire || { echo "KFAS reload already in progress" >&2; exit 1; }
+lock_acquire
+_lock_rc=$?
+if [ "$_lock_rc" = "1" ]; then
+    echo "KFAS reload already in progress" >&2
+    exit 1
+fi
+if [ "$_lock_rc" != "0" ]; then
+    echo "failed to acquire KFAS reload lock" >&2
+    exit 1
+fi
 trap cleanup_reload EXIT
 export KFAS_INTERNAL_LOCK=1
 
@@ -121,12 +134,17 @@ else
     fi
 fi
 
-if ! sh "$MODDIR/kfas_ctl.sh" stop-watcher >/dev/null; then
+WATCHER_STOPPED=1
+sh "$MODDIR/kfas_ctl.sh" stop-watcher >/dev/null &
+STOP_PID=$!
+wait "$STOP_PID"
+_stop_rc=$?
+STOP_PID=""
+if [ "$_stop_rc" -ne 0 ]; then
     note_warning "failed to stop kfas_watcher.sh during $MODE reload"
     echo "failed to stop existing kfas_watcher.sh" >&2
     exit 1
 fi
-WATCHER_STOPPED=1
 
 if [ "$MODE" = "hot" ] && [ "$DS_VAL" = "1" ]; then
     if ! sh "$MODDIR/kfas_daily.sh" apply-base "$DM_VAL" >/dev/null 2>>"$ERRLOG"; then

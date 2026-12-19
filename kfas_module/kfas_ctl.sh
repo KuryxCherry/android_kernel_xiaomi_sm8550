@@ -10,8 +10,12 @@ LOG_FILE="$USER_DIR/kfas_error.log"
 BG_FILTER_NODE="/proc/sys/walt/sched_bg_prio_filter"
 DAILY_SCHED_FLAG="/dev/.kfas_daily_sched"
 DAILY_MODE_FLAG="/dev/.kfas_daily_mode"
-LOCK_DIR="/dev/.kfas_reload.lock"
+LOCK_FILE="/dev/.kfas_reload.flock"
+WATCHER_LOCK="/dev/.kfas_watcher.lock"
+WATCHER_PID_FILE="/dev/.kfas_watcher.pid"
 LOCK_HELD=0
+WATCHER_STOPPED=0
+STOP_PID=""
 
 mkdir -p "$USER_DIR"
 [ -f "$GAMES_CONF" ] || [ ! -f "$MODDIR/games.conf" ] || cp -af "$MODDIR/games.conf" "$GAMES_CONF"
@@ -68,43 +72,90 @@ runtime_lock_acquire() {
     if [ "${KFAS_INTERNAL_LOCK:-0}" = "1" ]; then
         return 0
     fi
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || { rm -rf "$LOCK_DIR" 2>/dev/null; return 1; }
+    command -v flock >/dev/null 2>&1 || return 2
+    if ! ( exec 9<>"$LOCK_FILE" ) 2>/dev/null; then
+        echo "failed to open KFAS runtime lock: $LOCK_FILE" >&2
+        return 2
+    fi
+    exec 9<>"$LOCK_FILE" || return 2
+    _fl_err="/dev/.kfas_flock_ctl.$$"
+    flock -n 0 <&9 2>"$_fl_err"
+    _fl_rc=$?
+    _fl_msg=$(cat "$_fl_err" 2>/dev/null)
+    rm -f "$_fl_err" 2>/dev/null
+    if [ "$_fl_rc" = "0" ]; then
         LOCK_HELD=1
         return 0
     fi
-    _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-    if [ -z "$_rlpid" ]; then
-        sleep 0.1
-        _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    exec 9>&-
+    if [ "$_fl_rc" = "1" ] && [ -z "$_fl_msg" ]; then
+        return 1
     fi
-    if [ -n "$_rlpid" ] && kill -0 "$_rlpid" 2>/dev/null; then
-        _rlcmd=$(tr '\0' ' ' < "/proc/$_rlpid/cmdline" 2>/dev/null)
-        case "$_rlcmd" in
-            *kfas_reload.sh*|*kfas_ctl.sh*) return 1 ;;
-        esac
-    fi
-    rm -rf "$LOCK_DIR" 2>/dev/null
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
-        printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || { rm -rf "$LOCK_DIR" 2>/dev/null; return 1; }
-        LOCK_HELD=1
-        return 0
-    fi
-    return 1
+    [ -n "$_fl_msg" ] && printf '%s\n' "$_fl_msg" >&2
+    return 2
 }
 
 runtime_lock_release() {
     if [ "$LOCK_HELD" = "1" ]; then
-        _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
-        [ "$_rlpid" = "$$" ] && rm -rf "$LOCK_DIR" 2>/dev/null
+        exec 9>&-
         LOCK_HELD=0
     fi
 }
 
-trap runtime_lock_release EXIT
+runtime_lock_require() {
+    runtime_lock_acquire
+    _lock_rc=$?
+    if [ "$_lock_rc" = "1" ]; then
+        echo "KFAS runtime operation already in progress" >&2
+        exit 1
+    fi
+    if [ "$_lock_rc" != "0" ]; then
+        echo "failed to acquire KFAS runtime lock" >&2
+        exit 1
+    fi
+}
+
+watcher_cmd_matches() {
+    _wc_pid="$1"
+    [ -n "$_wc_pid" ] || return 1
+    kill -0 "$_wc_pid" 2>/dev/null || return 1
+    _wc_cmd=$(tr '\0' '\n' < "/proc/$_wc_pid/cmdline" 2>/dev/null)
+    _wc_a0=$(printf '%s\n' "$_wc_cmd" | sed -n '1p')
+    _wc_a1=$(printf '%s\n' "$_wc_cmd" | sed -n '2p')
+    _wc_a2=$(printf '%s\n' "$_wc_cmd" | sed -n '3p')
+    case "$_wc_a0" in
+        sh|*/sh)
+            _wc_script="$_wc_a1"
+            ;;
+        busybox|*/busybox)
+            [ "$_wc_a1" = "sh" ] || return 1
+            _wc_script="$_wc_a2"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    [ "$_wc_script" = "$MODDIR/kfas_watcher.sh" ] || [ "$_wc_script" = "/data/adb/modules/kfas_ctrl/kfas_watcher.sh" ] || return 1
+    return 0
+}
 
 watcher_pids() {
-    ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}'
+    _wp_found=""
+    _wp_cands=""
+    [ -r "$WATCHER_PID_FILE" ] && _wp_cands="$(cat "$WATCHER_PID_FILE" 2>/dev/null)"
+    [ -r "$WATCHER_LOCK/pid" ] && _wp_cands="$_wp_cands $(cat "$WATCHER_LOCK/pid" 2>/dev/null)"
+    _wp_ps=$(ps -ef 2>/dev/null | awk '/kfas_watcher\.sh/ {print $2}')
+    _wp_cands="$_wp_cands $_wp_ps"
+    for _wp_p in $_wp_cands; do
+        [ -n "$_wp_p" ] || continue
+        [ "$_wp_p" = "$$" ] && continue
+        watcher_cmd_matches "$_wp_p" || continue
+        case " $_wp_found " in
+            *" $_wp_p "*) ;;
+            *) _wp_found="$_wp_found $_wp_p" ;;
+        esac
+    done
+    printf '%s\n' "${_wp_found# }"
 }
 
 watcher_running() {
@@ -136,7 +187,9 @@ stop_watcher() {
             _wpids=$(watcher_pids)
         fi
     fi
-    rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* /dev/.kfas_cfg_* /data/local/tmp/.kfas_cfg_* 2>/dev/null || true
+    if [ -z "$_wpids" ]; then
+        rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* /dev/.kfas_cfg_* /data/local/tmp/.kfas_cfg_* 2>/dev/null || true
+    fi
     [ -z "$_wpids" ]
 }
 
@@ -148,7 +201,8 @@ start_watcher() {
     _try=0
     while [ "$_try" -lt 3 ]; do
         _try=$((_try + 1))
-        setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &
+        unset KFAS_INTERNAL_LOCK
+        setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 9>&- &
         _wait=0
         while [ "$_wait" -lt 15 ]; do
             sleep 0.1
@@ -165,6 +219,25 @@ start_watcher() {
     return 1
 }
 
+cleanup_ctl() {
+    _code=$?
+    trap '' INT TERM HUP
+    if [ -n "$STOP_PID" ]; then
+        wait "$STOP_PID" 2>/dev/null || true
+        STOP_PID=""
+    fi
+    if [ "$WATCHER_STOPPED" = "1" ]; then
+        trap - INT TERM HUP
+        start_watcher >/dev/null 2>&1 || true
+        WATCHER_STOPPED=0
+    fi
+    runtime_lock_release
+    trap - EXIT INT TERM HUP
+    exit "$_code"
+}
+trap 'exit 1' INT TERM HUP
+trap cleanup_ctl EXIT
+
 cmd="$1"
 shift
 
@@ -177,7 +250,7 @@ snapshot)
     else
         echo "kfas_present=0"
     fi
-    wpid=$(ps -ef 2>/dev/null | awk '/kfas_watcher\.sh/ && !/awk/ {print $2; exit}')
+    wpid=$(watcher_pids | awk '{print $1; exit}')
     echo "watcher_pid=${wpid:-0}"
     echo "enable=$(read_node enable)"
     echo "mode=$(read_node mode)"
@@ -382,7 +455,7 @@ list-apps)
     ;;
 
 resolve-probes)
-    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
+    runtime_lock_require
     [ -d "$KFAS_DIR" ] || { echo "KFAS kernel not active" >&2; exit 1; }
     sh "$MODDIR/kfas_resolve_probes.sh"
     ;;
@@ -398,42 +471,72 @@ detach)
     ;;
 
 restart-watcher)
-    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
-    stop_watcher || exit 1
+    runtime_lock_require
+    WATCHER_STOPPED=1
+    ( stop_watcher ) &
+    STOP_PID=$!
+    wait "$STOP_PID"
+    _restart_rc=$?
+    STOP_PID=""
+    if [ "$_restart_rc" -ne 0 ]; then
+        exit 1
+    fi
     start_watcher || exit 1
+    WATCHER_STOPPED=0
     echo "restarted"
     ;;
 
 stop-watcher)
-    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
+    runtime_lock_require
     stop_watcher || exit 1
     echo "stopped"
     ;;
 
 start-watcher)
-    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
+    runtime_lock_require
     start_watcher || exit 1
     echo "started"
     ;;
 
 apply-saved)
     [ -f "$TUNING_CONF" ] || exit 0
+    _apply_failed=0
+    _apply_keys=""
     while read -r k v rest; do
         [ -n "$k" ] || continue
         case "$k" in
             bg_prio_filter)
-                [ -w "$BG_FILTER_NODE" ] && printf '%s\n' "$v" > "$BG_FILTER_NODE" 2>/dev/null
+                if [ -w "$BG_FILTER_NODE" ]; then
+                    printf '%s\n' "$v" > "$BG_FILTER_NODE" 2>/dev/null || {
+                        _apply_failed=1
+                        _apply_keys="$_apply_keys $k"
+                    }
+                fi
                 ;;
             enable|mode|placement_enable|contain_workers|unpause_big|dcvs_enable|vip_comms)
-                [ -w "$KFAS_DIR/$k" ] && printf '%s\n' "$v" > "$KFAS_DIR/$k" 2>/dev/null
+                if [ -w "$KFAS_DIR/$k" ]; then
+                    printf '%s\n' "$v" > "$KFAS_DIR/$k" 2>/dev/null || {
+                        _apply_failed=1
+                        _apply_keys="$_apply_keys $k"
+                    }
+                fi
                 ;;
             tune:*)
                 m=$(printf '%s' "$k" | cut -d: -f2)
                 p=$(printf '%s' "$k" | cut -d: -f3)
-                [ -w "$KFAS_DIR/tuning" ] && printf '%s %s %s\n' "$m" "$p" "$v" > "$KFAS_DIR/tuning" 2>/dev/null
+                if [ -w "$KFAS_DIR/tuning" ]; then
+                    printf '%s %s %s\n' "$m" "$p" "$v" > "$KFAS_DIR/tuning" 2>/dev/null || {
+                        _apply_failed=1
+                        _apply_keys="$_apply_keys $k"
+                    }
+                fi
                 ;;
         esac
     done < "$TUNING_CONF"
+    if [ "$_apply_failed" = "1" ]; then
+        echo "apply-saved failed for:${_apply_keys}" >&2
+        exit 1
+    fi
     ;;
 
 *)
