@@ -45,6 +45,12 @@
   - **验证**：`git diff --check` 与既有 `verify.py` 4 组 Python 分支回归通过（DCVS 注册/缓存/投票、游戏与日用挂载/退出交错、生命周期、日用过滤与 WALT 调用计数）；WALT、触控、救帧改动经 codex 多轮文本复核并获准提交，联合复核确认救帧只经 FreqQoS 触发 limits 校正、不直接清除 WALT 门控状态，触控游戏让位与恢复职责分离；未执行内核编译、刷机或实机测试，无帧率/功耗结论。
   - **回退**：本轮在 `e18ed5f06` 之上提交；需要回退时对本次提交执行 `git revert <本次提交>`，保留上一版 `1.4.1-dev` 状态。
 
+- **KFAS `1.4.1-dev` deferred WALT 竞态追加修复**（按 codex 最终补丁复核）：
+  - `waltgov_work()` 把请求快照移入 `work_lock` 后再读 `update_lock`，消除 limits 已取消旧 pending 后 work 仍提交旧目标的窗口；deferred 与 limits 统一采用 `work_lock -> update_lock` 顺序。
+  - deferred 提交成功后无论请求序号是否变化都按实际生效频率和当前时间更新 `confirmed_*`；仅序号匹配时才更新当前请求的 `next_freq`、pending 与重试标志，旧请求失败且序号已变化时不覆盖新请求。
+  - `waltgov_update_freq()` 与 `waltgov_limits()` 的 fast-switch 成功分支均使用驱动返回的实际频率更新 `confirmed_*`；非 fast 分支的原 helper 语义已核对为 `__cpufreq_driver_target()` 关系选择一致。
+  - **验证**：`git diff --check`、既有 `verify.py` 4 组静态回归通过；尚无内核编译、刷机或实机数据。
+
 ### 2026-12-17
 
 - **`27bfe896953d`** — 合并 `upstream/android13-5.15`，当前 `Makefile` 基线为 `5.15.227`；`b88ce549` 在 `.github/workflows/sync_upstream.yml` 增加对应上游选项。本条仅补记已有提交，未执行新的合并或构建。
