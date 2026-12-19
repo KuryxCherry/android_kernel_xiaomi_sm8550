@@ -69,6 +69,18 @@ for sym in \
 done
 
 [ -n "$Q_OFF" ] || exit 1
+# probes_store tears down the current game even for an identical write.
+# Manual maintenance must not disturb it. Boot/hot reload own their watcher.
+if [ "$1" = manual ]; then
+    if IFS= read -r current < "$KFAS_PROBES" && [ "$current" = "$LIB $Q_OFF $DQ_OFF" ]; then
+        echo '探针已是最新，未重复写入'
+        exit 0
+    fi
+    if ! read -r pid rest < "${KFAS_PROBES%/*}/target" || [ "$pid" != 0 ]; then
+        echo '游戏会话正在运行或状态不可用，未更改探针，请退出游戏后重试' >&2
+        exit 1
+    fi
+fi
 if ! printf '%s %s %s\n' "$LIB" "$Q_OFF" "$DQ_OFF" > "$KFAS_PROBES"; then
     exit 1
 fi

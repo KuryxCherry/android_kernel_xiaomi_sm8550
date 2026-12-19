@@ -1,6 +1,6 @@
 #!/system/bin/sh
 MODVER=$(grep '^version=' "$MODPATH/module.prop" 2>/dev/null | cut -d= -f2)
-ui_print "- Installing KFAS Controller ${MODVER:-v1.6.3} (Game KFAS + 4-Mode Daily Scheduler + WebUI)"
+ui_print "- Installing KFAS Controller ${MODVER:-v1.6.4} (Game KFAS + 4-Mode Daily Scheduler + WebUI)"
 
 # KernelSU hot install: replace the active module and run hotinstall.sh immediately.
 # Older installers ignore these variables and fall back to the normal reboot flow.

@@ -363,7 +363,7 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
           </div>
           <div class="tune-grid" id="tune-grid"></div>
           <div style="margin-top:10px;display:flex;justify-content:space-between;gap:8px">
-            <button class="btn sec sm" id="btn-reset-tune">清除覆盖</button>
+            <button class="btn sec sm" id="btn-reset-tune">清除游戏四档覆盖</button>
             <button class="btn sm" id="btn-save-tune">保存参数</button>
           </div>
         </div>
@@ -409,6 +409,7 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
       <button class="chip" data-fps="120">120</button>
       <button class="chip" data-fps="144">144</button>
     </div>
+    <input type="text" id="extra-fps" placeholder="其他帧率（可选，如 24,50,165）" style="margin-top:10px" />
     <button class="btn" style="width:100%;margin-top:8px" id="btn-save-game">保存</button>
   </div>
 </div>
@@ -423,7 +424,7 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
 <script>
 const CTL = '/data/adb/modules/kfas_ctrl/kfas_ctl.sh';
 const $ = id => document.getElementById(id);
-let cbSeq = 0, inFlight = false, installedApps = [], lastGamesSig = '', lastTuneSig = '';
+let cbSeq = 0, inFlight = false, refreshQueued = false, installedApps = [], lastGamesSig = '', lastTuneSig = '';
 const labelCache = new Map();
 const state = {
   meta: {}, status: {}, topoLine: '',
@@ -720,7 +721,7 @@ function renderAll() {
 }
 
 async function refresh(silent = false) {
-  if (inFlight) return;
+  if (inFlight) { refreshQueued = true; return; }
   inFlight = true;
   try {
     parseSnapshot(await ctl('snapshot'));
@@ -729,6 +730,7 @@ async function refresh(silent = false) {
     if (!silent) toast('读取失败: ' + e.message);
   } finally {
     inFlight = false;
+    if (refreshQueued) { refreshQueued = false; await refresh(true); }
   }
 }
 
@@ -777,6 +779,8 @@ function renderPicker(q) {
 async function openGameModal(pkg = '', fps = '60,120') {
   $('modal-title').textContent = pkg ? '编辑帧率' : '添加游戏';
   $('edit-pkg').value = pkg;
+  $('edit-pkg').readOnly = !!pkg;
+  $('extra-fps').value = '';
   $('app-search').value = '';
   $('app-search').style.display = pkg ? 'none' : 'block';
   const sel = new Set(String(fps).split(',').map(s => s.trim()).filter(Boolean));
@@ -866,17 +870,34 @@ document.querySelectorAll('#tune-mode-chips .chip').forEach(c => {
     renderAll();
   };
 });
+function setTuneBusy(busy) {
+  document.querySelectorAll('#tune-mode-chips button, #tune-grid input, #btn-save-tune, #btn-reset-tune')
+    .forEach(el => { el.disabled = busy; });
+}
 $('btn-save-tune').onclick = async () => {
-  try {
-    for (const inp of document.querySelectorAll('#tune-grid input[data-tkey]')) {
-      if (inp.value.trim() !== '') await ctl('tune', state.editTuneMode, inp.dataset.tkey, inp.value.trim());
+  const mode = state.editTuneMode, args = [];
+  for (const inp of document.querySelectorAll('#tune-grid input[data-tkey]')) {
+    const value = inp.value.trim();
+    if (inp.validity.badInput || (value && (!/^\d+$/.test(value) || !inp.checkValidity()))) {
+      inp.focus(); toast(`${inp.dataset.tkey} 应为 ${inp.min}–${inp.max} 的整数`); return;
     }
-    toast('已保存 ' + state.editTuneMode + ' 参数');
+    if (value) args.push(inp.dataset.tkey, value);
+  }
+  if (!args.length) { toast('没有可保存的参数'); return; }
+  setTuneBusy(true);
+  try {
+    await ctl('tune', mode, ...args);
+    toast('已保存 ' + mode + ' 参数');
+    lastTuneSig = '';
     await refresh(true);
   } catch (e) { toast(e.message); }
+  finally { setTuneBusy(false); }
 };
 $('btn-reset-tune').onclick = async () => {
-  try { await ctl('reset-tuning'); toast('已清除覆盖，重启后恢复默认'); } catch (e) { toast(e.message); }
+  setTuneBusy(true);
+  try { await ctl('reset-tuning'); toast('已清除游戏四档参数覆盖，重启后恢复默认'); }
+  catch (e) { toast(e.message); }
+  finally { setTuneBusy(false); }
 };
 $('btn-vip').onclick = async () => {
   try { await ctl('set', 'vip_comms', $('in-vip').value.trim() || '-'); toast('已更新 VIP'); await refresh(true); }
@@ -888,10 +909,18 @@ $('game-modal').onclick = e => { if (e.target === $('game-modal')) $('game-modal
 $('app-search').oninput = e => renderPicker(e.target.value);
 $('btn-save-game').onclick = async () => {
   const pkg = $('edit-pkg').value.trim();
-  const fps = [...document.querySelectorAll('#fps-chips .chip.active')].map(c => c.dataset.fps).join(',');
-  if (!pkg || !fps) { toast('请填好包名和帧率'); return; }
-  try { await ctl('game-set', pkg, fps); $('game-modal').classList.remove('open'); toast('已保存'); await refresh(true); }
+  const selected = [...document.querySelectorAll('#fps-chips .chip.active')].map(c => c.dataset.fps);
+  const extra = $('extra-fps').value.trim();
+  if (extra) selected.push(...extra.split(/[,，]/).map(f => f.trim()));
+  if (!pkg || !selected.length) { toast('请填好包名和帧率'); return; }
+  const fps = [...new Set(selected.map(Number))].sort((a,b) => a-b);
+  if (fps.length > 8 || selected.some(f => !/^\d+$/.test(f) || +f < 15 || +f > 240)) {
+    toast('请选 1–8 个帧率，范围 15–240'); return;
+  }
+  $('btn-save-game').disabled = true;
+  try { await ctl('game-set', pkg, fps.join(',')); $('game-modal').classList.remove('open'); toast('已保存，下次挂载游戏时生效'); await refresh(true); }
   catch (e) { toast(e.message); }
+  finally { $('btn-save-game').disabled = false; }
 };
 $('btn-probes').onclick = async () => {
   try { toast((await ctl('resolve-probes')).trim() || '探针已更新'); await refresh(true); } catch (e) { toast(e.message); }

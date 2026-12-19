@@ -74,6 +74,17 @@
   - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；既有 watcher 隔离断言 84 项、主循环集成测试 3 项通过；热重载状态/锁/开机兼容/混合 shell 并发/错误可见性/flock 70 故障测试 56 项、`kfas_ctl` 启动存活/单实例/同名参数进程/重启中断/恢复后再次停止/flock 70 故障测试 30 项、实际脚本热重载集成测试 11 项、停止期间 TERM 恢复与连续重载测试 7 项、`apply-saved` 首项失败但末项成功测试 6 项、watcher 混合 shell 并发/失效锁/SIGKILL 重启/锁失败/flock 70 故障测试 14 项、模拟 KernelSU 热安装升级链测试 11 项全部通过；`node --check` 校验 WebUI 内联脚本通过；`customize.sh` 热安装声明与 `hotinstall.sh` 成功/失败路径已验证。待 Codex 复核；真机未部署。
   - **回退**：回退本项改动即可移除热重载/热安装入口并恢复原启动服务实现。
 
+- **KFAS Controller `v1.6.4` 控制端稳定性修复**：
+  - **改动文件**：`kfas_module/kfas_ctl.sh`、`kfas_module/kfas_resolve_probes.sh`、`kfas_module/customize.sh`、`kfas_module/module.prop`、`kfas_module/webroot/index.html`、`kfas_module/README.md`。
+  - **内容**：
+    - 分档参数热调改为一次保存固定一个游戏档位：整组校验后只写有变化的内核节点，写入或配置提交失败时尝试还原原值；`tune` 保留原三参数形式并支持追加多组参数/值。
+    - `reset-tuning` 仅清理游戏四档 `tune:*` 记录，不再删除开关、VIP、后台过滤与日用配置；共享配置写入统一使用 `flock` 与同目录临时文件。
+    - 游戏名单支持 15–240 自定义帧率（排序去重、最多 8 项），保存不主动断开当前会话，下次挂载生效；编辑已有游戏时锁包名，保存中禁用按钮。
+    - 手动解析探针时结果相同则跳过写入，游戏会话运行中或无法读取目标状态时拒绝覆盖；开机/热重载维持原流程。
+    - WebUI 将并发刷新合并排队；控制端版本升至 `v1.6.4` / `10604`。日用调度、前台哨兵、热重载脚本与内核源码未改动。
+  - **验证**：`sh -n`（mksh/dash）、本地模拟测试（配置并发读写、批量调参/回滚、帧率校验、探针保护、WebUI 交互）与安装包完整性检查通过；真机未部署。
+  - **回退**：回退本项改动即可恢复 `v1.6.3` 控制端。
+
 ### 2026-12-17
 
 - **`27bfe896953d`** — 合并 `upstream/android13-5.15`，当前 `Makefile` 基线为 `5.15.227`；`b88ce549` 在 `.github/workflows/sync_upstream.yml` 增加对应上游选项。本条仅补记已有提交，未执行新的合并或构建。

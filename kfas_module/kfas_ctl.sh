@@ -16,6 +16,9 @@ WATCHER_PID_FILE="/dev/.kfas_watcher.pid"
 LOCK_HELD=0
 WATCHER_STOPPED=0
 STOP_PID=""
+CFG_TMP=""
+CFG_LOCKED=0
+TUNE_UNDO=""
 
 mkdir -p "$USER_DIR"
 [ -f "$GAMES_CONF" ] || [ ! -f "$MODDIR/games.conf" ] || cp -af "$MODDIR/games.conf" "$GAMES_CONF"
@@ -46,26 +49,113 @@ read_daily_mode_conf() {
     printf '%s' "$_dm"
 }
 
-persist_kv() {
-    key="$1"
-    val="$2"
-    tmp="$TUNING_CONF.tmp"
-    touch "$TUNING_CONF"
-    awk -v k="$key" '$1 != k { print }' "$TUNING_CONF" > "$tmp"
-    printf '%s %s\n' "$key" "$val" >> "$tmp"
-    mv -f "$tmp" "$TUNING_CONF"
+# Serialize read/modify/rename of the shared config. Never hold this lock
+# while running a scene helper. The reload lock (when needed) comes first.
+config_lock() {
+    [ "$CFG_LOCKED" = 0 ] || return 0
+    exec 8<>/dev/.kfas_config.flock || exit 1
+    flock 0 <&8 || { echo '配置锁不可用' >&2; exit 1; }
+    CFG_LOCKED=1
 }
 
-persist_tune() {
+config_begin() {
+    config_lock
+    CFG_SRC="$1"
+    [ ! -e "$CFG_SRC" ] || [ -f "$CFG_SRC" ] || exit 1
+    [ -f "$CFG_SRC" ] || CFG_SRC=/dev/null
+    CFG_TMP="$1.tmp.$$"
+}
+
+config_commit() {
+    mv -f "$CFG_TMP" "$1" || { echo '配置保存失败' >&2; exit 1; }
+    CFG_TMP=""
+    TUNE_UNDO=""
+    exec 8>&-
+    CFG_LOCKED=0
+}
+
+persist_kv() {
+    config_begin "$TUNING_CONF"
+    awk -v k="$1" '$1 != k { print }' "$CFG_SRC" > "$CFG_TMP" || exit 1
+    printf '%s %s\n' "$1" "$2" >> "$CFG_TMP" || exit 1
+    config_commit "$TUNING_CONF"
+}
+
+# Mirror the WebUI bounds, including its device-specific frequency ceiling.
+valid_tune() {
+    case "$2" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#2}" -le 7 ] || return 1
+    case "$1" in
+        margin_pct)       [ "$2" -le 35 ] ;;
+        up_gain)          [ "$2" -ge 20 ] && [ "$2" -le 400 ] ;;
+        down_gain)        [ "$2" -ge 10 ] && [ "$2" -le 300 ] ;;
+        down_hold)        [ "$2" -ge 2 ] && [ "$2" -le 120 ] ;;
+        little_floor_khz) [ "$2" -le 2016000 ] ;;
+        temp_mc)          [ "$2" -le 110000 ] ;;
+        worker_umax|crit_umin) [ "$2" -le 1024 ] ;;
+        prime)            [ "$2" -le 1 ] ;;
+        *) return 1 ;;
+    esac
+}
+
+rollback_tune() {
+    for _old in $TUNE_UNDO; do
+        printf '%s %s %s\n' "$mode" "${_old%%=*}" "${_old#*=}" > "$KFAS_DIR/tuning" ||
+            echo "无法回滚 $mode ${_old%%=*}，请刷新核对" >&2
+    done
+}
+
+# Accept the original single pair or a complete form in one invocation.
+save_tune() {
     mode="$1"
-    param="$2"
-    val="$3"
-    key="tune:${mode}:${param}"
-    tmp="$TUNING_CONF.tmp"
-    touch "$TUNING_CONF"
-    awk -v k="$key" '$1 != k { print }' "$TUNING_CONF" > "$tmp"
-    printf '%s %s\n' "$key" "$val" >> "$tmp"
-    mv -f "$tmp" "$TUNING_CONF"
+    case "$mode" in
+        powersave|balance|performance|fast) ;;
+        *) echo 'invalid mode' >&2; exit 1 ;;
+    esac
+    shift
+    [ "$#" -gt 0 ] && [ "$#" -le 18 ] && [ $(( $# % 2 )) -eq 0 ] || {
+        echo '参数必须成对提供' >&2; exit 1
+    }
+    edits=""
+    while [ "$#" -gt 0 ]; do
+        valid_tune "$1" "$2" || { echo "参数越界或无效: $1" >&2; exit 1; }
+        case " $edits" in *" $1="*) echo "重复参数: $1" >&2; exit 1 ;; esac
+        edits="${edits:+$edits }$1=$2"
+        shift 2
+    done
+    runtime_lock_require
+    config_begin "$TUNING_CONF"
+    [ -r "$KFAS_DIR/tuning" ] && [ -w "$KFAS_DIR/tuning" ] || {
+        echo '内核游戏调参接口不可用' >&2; exit 1
+    }
+    previous=$(awk -v m="$mode:" '$1 == m {print; exit}' "$KFAS_DIR/tuning") || exit 1
+    pending=""
+    for pair in $edits; do
+        param=${pair%%=*}
+        old=${previous#*" $param="}
+        old=${old%% *}
+        case "$old" in ''|*[!0-9]*) echo "无法读取原值: $param" >&2; exit 1 ;; esac
+        [ "$old" = "${pair#*=}" ] || pending="$pending $pair"
+    done
+    awk -v mode="$mode" -v edits="$edits" '
+        BEGIN {
+            n = split(edits, pairs, " ")
+            for (i = 1; i <= n; i++) {
+                split(pairs[i], kv, "=")
+                keys[i] = "tune:" mode ":" kv[1]
+                values[keys[i]] = kv[2]
+            }
+        }
+        !($1 in values) { print }
+        END { for (i = 1; i <= n; i++) print keys[i], values[keys[i]] }
+    ' "$CFG_SRC" > "$CFG_TMP" || exit 1
+    for pair in $pending; do
+        param=${pair%%=*}
+        old=${previous#*" $param="}
+        TUNE_UNDO="$param=${old%% *} $TUNE_UNDO"
+        printf '%s %s %s\n' "$mode" "$param" "${pair#*=}" > "$KFAS_DIR/tuning" || exit 1
+    done
+    config_commit "$TUNING_CONF"
 }
 
 runtime_lock_acquire() {
@@ -222,6 +312,10 @@ start_watcher() {
 cleanup_ctl() {
     _code=$?
     trap '' INT TERM HUP
+    if [ -n "$TUNE_UNDO" ] && [ -f "$CFG_TMP" ]; then
+        rollback_tune
+    fi
+    [ -z "$CFG_TMP" ] || rm -f "$CFG_TMP"
     if [ -n "$STOP_PID" ]; then
         wait "$STOP_PID" 2>/dev/null || true
         STOP_PID=""
@@ -241,6 +335,10 @@ trap cleanup_ctl EXIT
 cmd="$1"
 shift
 
+# Serialize set's runtime write with its persisted value, including older
+# one-off config writers. The existing daily command handlers stay intact.
+[ "$cmd" != set ] || config_lock
+
 case "$cmd" in
 snapshot)
     echo "===META==="
@@ -250,7 +348,13 @@ snapshot)
     else
         echo "kfas_present=0"
     fi
-    wpid=$(watcher_pids | awk '{print $1; exit}')
+    # Only the status panel needs a single PID. Keep full scans for shutdown.
+    wpid=""
+    if [ -r "$WATCHER_PID_FILE" ]; then
+        read -r wpid < "$WATCHER_PID_FILE" || wpid=""
+    fi
+    case "$wpid" in ''|*[!0-9]*|0) wpid="" ;; esac
+    watcher_cmd_matches "$wpid" || wpid=$(watcher_pids | awk '{print $1; exit}')
     echo "watcher_pid=${wpid:-0}"
     echo "enable=$(read_node enable)"
     echo "mode=$(read_node mode)"
@@ -290,6 +394,7 @@ bg-filter)
         echo "value must be 0 or 124..139" >&2
         exit 1
     fi
+    config_lock
     if [ -w "$BG_FILTER_NODE" ]; then
         printf '%s\n' "$val" > "$BG_FILTER_NODE" || exit 1
     fi
@@ -383,43 +488,42 @@ set)
     ;;
 
 tune)
-    mode="$1"
-    param="$2"
-    val="$3"
-    case "$mode" in
-        powersave|balance|performance|fast) ;;
-        *) echo "invalid mode" >&2; exit 1 ;;
-    esac
-    case "$param" in
-        margin_pct|up_gain|down_gain|down_hold|little_floor_khz|temp_mc|worker_umax|crit_umin|prime) ;;
-        *) echo "invalid param" >&2; exit 1 ;;
-    esac
-    case "$val" in
-        ''|*[!0-9]*) echo "invalid value" >&2; exit 1 ;;
-    esac
-    if [ -w "$KFAS_DIR/tuning" ]; then
-        printf '%s %s %s\n' "$mode" "$param" "$val" > "$KFAS_DIR/tuning" || exit 1
-    fi
-    persist_tune "$mode" "$param" "$val"
+    save_tune "$@"
     ;;
 
 reset-tuning)
-    rm -f "$TUNING_CONF"
+    runtime_lock_require
+    config_begin "$TUNING_CONF"
+    if [ "$CFG_SRC" != /dev/null ]; then
+        awk '$1 !~ /^tune:(powersave|balance|performance|fast):/' "$CFG_SRC" > "$CFG_TMP" || exit 1
+        config_commit "$TUNING_CONF"
+    fi
     echo "cleared"
     ;;
 
-game-set)
+game-set|game-del)
     pkg="$1"
-    fps="$2"
-    [ -n "$pkg" ] && [ -n "$fps" ] || { echo "missing args" >&2; exit 1; }
     case "$pkg" in
-        *[!a-zA-Z0-9._-]*) echo "invalid package" >&2; exit 1 ;;
+        ''|*[!a-zA-Z0-9._-]*) echo "invalid package" >&2; exit 1 ;;
     esac
-    case "$fps" in
-        *[!0-9,]*) echo "invalid fps list" >&2; exit 1 ;;
-    esac
-    tmp="$GAMES_CONF.tmp"
-    touch "$GAMES_CONF"
+    if [ "$cmd" = game-set ]; then
+        case "$2" in
+            ''|,*|*,|*,,*|*[!0-9,]*) echo '帧率列表格式错误' >&2; exit 1 ;;
+        esac
+        fps=$(awk -v list="$2" 'BEGIN {
+            n = split(list, f, ",")
+            for (i = 1; i <= n; i++) {
+                v = f[i] + 0
+                if (v < 15 || v > 240) exit 1
+                if (!seen[v]++ && ++count > 8) exit 1
+            }
+            for (i = 15; i <= 240; i++) if (seen[i]) {
+                printf "%s%d", sep, i
+                sep = ","
+            }
+        }') || { echo '请选 1–8 个不同帧率，范围 15–240' >&2; exit 1; }
+    fi
+    config_begin "$GAMES_CONF"
     awk -F'=' -v p="$pkg" '
         /^[[:space:]]*#/ || /^[[:space:]]*$/ { print; next }
         {
@@ -428,26 +532,11 @@ game-set)
             gsub(/"/, "", k)
             if (k != p) print
         }
-    ' "$GAMES_CONF" > "$tmp"
-    printf '%s = %s\n' "$pkg" "$fps" >> "$tmp"
-    mv -f "$tmp" "$GAMES_CONF"
-    ;;
-
-game-del)
-    pkg="$1"
-    [ -n "$pkg" ] || exit 1
-    [ -f "$GAMES_CONF" ] || exit 0
-    tmp="$GAMES_CONF.tmp"
-    awk -F'=' -v p="$pkg" '
-        /^[[:space:]]*#/ || /^[[:space:]]*$/ { print; next }
-        {
-            k = $1
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
-            gsub(/"/, "", k)
-            if (k != p) print
-        }
-    ' "$GAMES_CONF" > "$tmp"
-    mv -f "$tmp" "$GAMES_CONF"
+    ' "$CFG_SRC" > "$CFG_TMP" || exit 1
+    if [ "$cmd" = game-set ]; then
+        printf '%s = %s\n' "$pkg" "$fps" >> "$CFG_TMP" || exit 1
+    fi
+    config_commit "$GAMES_CONF"
     ;;
 
 list-apps)
@@ -457,7 +546,7 @@ list-apps)
 resolve-probes)
     runtime_lock_require
     [ -d "$KFAS_DIR" ] || { echo "KFAS kernel not active" >&2; exit 1; }
-    sh "$MODDIR/kfas_resolve_probes.sh"
+    sh "$MODDIR/kfas_resolve_probes.sh" manual
     ;;
 
 hot-reload)
@@ -522,8 +611,10 @@ apply-saved)
                 fi
                 ;;
             tune:*)
-                m=$(printf '%s' "$k" | cut -d: -f2)
-                p=$(printf '%s' "$k" | cut -d: -f3)
+                _fields=${k#tune:}
+                m=${_fields%%:*}
+                p=${_fields#*:}
+                p=${p%%:*}
                 if [ -w "$KFAS_DIR/tuning" ]; then
                     printf '%s %s %s\n' "$m" "$p" "$v" > "$KFAS_DIR/tuning" 2>/dev/null || {
                         _apply_failed=1
