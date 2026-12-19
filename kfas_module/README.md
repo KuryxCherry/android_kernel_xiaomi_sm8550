@@ -17,4 +17,4 @@
 - **`kfas_ctl.sh` & `webroot/`**：KernelSU Manager 原生三栏管理 WebUI，支持游戏与日用独立四档切换、游戏名单及目标帧率管理、分档参数热调持久化及内核 `sched_bg_prio_filter` 阈值调节。
 
 ## 打包与刷入
-将本目录内除 `*.zip` 外的全部文件打包为 zip（根目录包含 `module.prop`），在 KernelSU Manager 中安装并重启生效。
+将本目录内除 `*.zip` 外的全部文件打包为 zip（根目录包含 `module.prop`），在 KernelSU Manager 中安装。安装包通过 `customize.sh` 请求 KernelSU 热安装：支持热安装的版本会立即替换活动模块并执行 `hotinstall.sh` 自动重载脚本，无需重启即可使用新版脚本和 WebUI；旧安装器会自动回退为重启后生效。安装后也可在设置页的维护工具中点击“热重载模块”，重新应用日用基线、已保存参数和探针配置，并重启 watcher。热重载适用于 KFAS 控制模块，更新内核本身仍需重启。

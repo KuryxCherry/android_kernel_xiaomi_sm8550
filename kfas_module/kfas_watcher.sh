@@ -14,6 +14,8 @@ KFAS_DAILY_EN="$KFAS_DIR/daily_enable"
 DAILY_SCHED_FLAG="/dev/.kfas_daily_sched"
 DAILY_MODE_FLAG="/dev/.kfas_daily_mode"
 ERRLOG="/sdcard/Android/kfas/kfas_error.log"
+WATCHER_LOCK="/dev/.kfas_watcher.lock"
+WATCHER_LOCKED=0
 
 CUR_KIND=""
 CUR_PKG=""
@@ -49,12 +51,39 @@ cleanup_watcher() {
     [ -n "$LPID" ] && kill "$LPID" 2>/dev/null
     [ -n "$FIFO" ] && rm -f "$FIFO" 2>/dev/null
     [ -n "$CFG_STAMP" ] && rm -f "$CFG_STAMP" 2>/dev/null
+    if [ -f "$WATCHER_LOCK/pid" ] && [ "$(cat "$WATCHER_LOCK/pid" 2>/dev/null)" = "$$" ]; then
+        rm -rf "$WATCHER_LOCK" 2>/dev/null
+    fi
     exit 0
 }
 trap cleanup_watcher INT TERM HUP EXIT
 
 log_err() {
     [ -d /sdcard/Android/kfas ] && echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$ERRLOG" 2>/dev/null
+}
+
+acquire_watcher_lock() {
+    if mkdir "$WATCHER_LOCK" 2>/dev/null; then
+        printf '%s\n' "$$" > "$WATCHER_LOCK/pid" 2>/dev/null || { rm -rf "$WATCHER_LOCK" 2>/dev/null; return 1; }
+        return 0
+    fi
+    _wlpid=$(cat "$WATCHER_LOCK/pid" 2>/dev/null)
+    if [ -z "$_wlpid" ]; then
+        sleep 0.1
+        _wlpid=$(cat "$WATCHER_LOCK/pid" 2>/dev/null)
+    fi
+    if [ -n "$_wlpid" ] && kill -0 "$_wlpid" 2>/dev/null; then
+        _wlcmd=$(tr '\0' ' ' < "/proc/$_wlpid/cmdline" 2>/dev/null)
+        case "$_wlcmd" in
+            *kfas_watcher.sh*) return 1 ;;
+        esac
+    fi
+    rm -rf "$WATCHER_LOCK" 2>/dev/null
+    if mkdir "$WATCHER_LOCK" 2>/dev/null; then
+        printf '%s\n' "$$" > "$WATCHER_LOCK/pid" 2>/dev/null || { rm -rf "$WATCHER_LOCK" 2>/dev/null; return 1; }
+        return 0
+    fi
+    return 1
 }
 
 trim_str() {
@@ -825,6 +854,10 @@ make_event_fifo() {
 }
 
 while true; do
+    if [ "$WATCHER_LOCKED" = "0" ]; then
+        acquire_watcher_lock || exit 0
+        WATCHER_LOCKED=1
+    fi
     [ -d "$KFAS_DIR" ] || { sleep 5; continue; }
 
     if ! make_event_fifo; then

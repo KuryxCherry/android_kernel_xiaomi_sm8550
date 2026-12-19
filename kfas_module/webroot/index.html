@@ -379,6 +379,7 @@ nav.tabs button.active { background: var(--accent-bg); color: var(--accent); }
           </div>
           <div class="sub" style="margin-top:10px" id="probes-text">探针: --</div>
           <div class="chips">
+            <button class="btn sm" id="btn-hot-reload">热重载模块</button>
             <button class="btn sec sm" id="btn-probes">解析探针</button>
             <button class="btn sec sm" id="btn-restart-w">重启哨兵</button>
             <button class="btn danger sm" id="btn-detach">断开会话</button>
@@ -441,7 +442,7 @@ const TUNE_FIELDS = [
 ];
 
 const shQuote = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
-function toast(msg) {
+function toast(msg, ms = 2000) {
   if (window.ksu && typeof window.ksu.toast === 'function') {
     try { window.ksu.toast(msg); } catch (_) {}
   }
@@ -449,10 +450,10 @@ function toast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.remove('show'), 2000);
+  el._t = setTimeout(() => el.classList.remove('show'), ms);
 }
 
-function ksuExec(cmd) {
+function ksuExec(cmd, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     if (!window.ksu || typeof window.ksu.exec !== 'function') {
       reject(new Error('请在 KernelSU Manager 中打开'));
@@ -465,12 +466,15 @@ function ksuExec(cmd) {
       Number(errno || 0) ? reject(new Error((stderr || stdout || ('exit ' + errno)).trim()))
                          : resolve(String(stdout || ''));
     };
-    timer = setTimeout(() => { delete window[name]; reject(new Error('超时')); }, 10000);
+    timer = setTimeout(() => { delete window[name]; reject(new Error('超时')); }, timeoutMs);
     try { window.ksu.exec(cmd, null, name); }
     catch (e) { clearTimeout(timer); delete window[name]; reject(e); }
   });
 }
-const ctl = (...args) => ksuExec('sh ' + shQuote(CTL) + ' ' + args.map(shQuote).join(' '));
+const ctl = (...args) => ksuExec(
+  'sh ' + shQuote(CTL) + ' ' + args.map(shQuote).join(' '),
+  args[0] === 'hot-reload' ? 30000 : 10000
+);
 
 function loadAppLabels(pkgs) {
   const missing = pkgs.filter(p => p && !labelCache.has(p));
@@ -891,6 +895,19 @@ $('btn-save-game').onclick = async () => {
 };
 $('btn-probes').onclick = async () => {
   try { toast((await ctl('resolve-probes')).trim() || '探针已更新'); await refresh(true); } catch (e) { toast(e.message); }
+};
+$('btn-hot-reload').onclick = async () => {
+  const button = $('btn-hot-reload');
+  button.disabled = true;
+  toast('正在重应用设置并重启哨兵');
+  try {
+    toast((await ctl('hot-reload')).trim() || '模块热重载完成');
+    await refresh(true);
+  } catch (e) {
+    toast(e.message || '模块热重载失败', 5000);
+  } finally {
+    button.disabled = false;
+  }
 };
 $('btn-restart-w').onclick = async () => {
   try { await ctl('restart-watcher'); toast('哨兵已重启'); await refresh(true); } catch (e) { toast(e.message); }

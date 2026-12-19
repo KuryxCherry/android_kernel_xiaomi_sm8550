@@ -22,7 +22,7 @@
 | **省电与唤醒** | **RCU_LAZY** 默认启用；**`CONFIG_KFENCE_DEFERRABLE=y`** 避免每 500ms 强唤醒空闲核；**省电工作队列**默认开启；唤醒/定时/PCI PME 省电微调；静默 AVC audit 与 Binder 调试日志 | `# CONFIG_RCU_LAZY_DEFAULT_OFF is not set`、`CONFIG_KFENCE_DEFERRABLE=y`、`CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`、`security/lsm_audit.c`、`drivers/android/binder.c` |
 | **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；EROFS `z_erofs_pcluster_readmore()` 越界扫描修复；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/erofs/zdata.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
 | **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复）；下调小核 `DEFAULT_SILVER_RTG_BOOST_FREQ` 至 `787.2 MHz`、默认开启 `sched_conservative_pl=1` 并在 WALT 下锁定开机命令行 PELT 为 `1x`；保留原生同步 Binder `RTG<->RT` / `KFAS` MVP 继承并补齐空闲归还清理；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair,pelt}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
-| **游戏控帧与日用触控调度（KFAS）** | 内置 **KFAS v1.4.0**（Kernel Frame-Aware Scheduler）：游戏态默认对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS`、线程分层放核与高通 L3/DDR 总线 DCVS；日用态内置 `kfas_touch.c` 四档触控调度状态机（`powersave` / `balance` / `performance` / `fast`，开机默认 `daily_sched_enable=0` 关闭），通过内核 `input_handler` 监听触屏按下/移动/抬起及保持定时器直接切换独立 `daily_max_req`/`daily_min_req`、WALT `up/down_rate_limit_us`/`hispeed_freq` 与引用计数 `sched_boost`，进出游戏自动原子挂起与恢复日用策略；保留 `daily_enable` 开机强制归零 | `drivers/kfas/`、`include/linux/kfas.h`、`kernel/sched/walt/{walt,cpufreq_walt}.c`、`kfas_module/`（`v1.6.2`）、`CONFIG_KFAS=y` |
+| **游戏控帧与日用触控调度（KFAS）** | 内置 **KFAS v1.4.0**（Kernel Frame-Aware Scheduler）：游戏态默认对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS`、线程分层放核与高通 L3/DDR 总线 DCVS；日用态内置 `kfas_touch.c` 四档触控调度状态机（`powersave` / `balance` / `performance` / `fast`，开机默认 `daily_sched_enable=0` 关闭），通过内核 `input_handler` 监听触屏按下/移动/抬起及保持定时器直接切换独立 `daily_max_req`/`daily_min_req`、WALT `up/down_rate_limit_us`/`hispeed_freq` 与引用计数 `sched_boost`，进出游戏自动原子挂起与恢复日用策略；保留 `daily_enable` 开机强制归零 | `drivers/kfas/`、`include/linux/kfas.h`、`kernel/sched/walt/{walt,cpufreq_walt}.c`、`kfas_module/`（`v1.6.3`）、`CONFIG_KFAS=y` |
 | **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink，已合入写完成无锁计数快路径、Binder 事务快速退出与栈清零下沉、Netfilter 空名单零开销直放行、GENL 监听者门控、异步清理降级容错，以及异步 Binder 清理运行时开关、状态查询与主动清理命令） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
 
@@ -62,6 +62,16 @@
   - **改动**：`kfas_module/kfas_watcher.sh` 的 `query_focused_pkg()` 增加分级回退：`dumpsys window displays` → `dumpsys window` → `dumpsys activity activities`（`mResumedActivity|topResumedActivity|ResumedActivity`）→ `dumpsys activity top`；当窗口 dump 明确有 `mCurrentFocus` 但无 activity package（锁屏/系统窗口）时不回退到 activity，避免误挂后台游戏；`schedule_sync` 对正常的 `focus_unknown` 不再写错误日志；版本升至 `v1.6.2` / `10602`，`module.prop`、`customize.sh` 同步。
   - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；Android `/system/bin/sh` 隔离模拟 84 项断言通过（新增 API 36 `ResumedActivity`、系统窗口遮挡、静默无焦点回归）；主循环集成测试 3 项通过；Codex 复核通过；现场 dumpsys 未取得，真机未部署。
   - **回退**：回退本项提交即可恢复 `v1.6.1` 前台解析与版本号。
+
+- **KFAS Controller `v1.6.3` 热重载与热安装**：
+  - **改动文件**：`kfas_module/kfas_reload.sh`、`kfas_module/hotinstall.sh`、`kfas_module/kfas_watcher.sh`、`kfas_module/service.sh`、`kfas_module/kfas_ctl.sh`、`kfas_module/customize.sh`、`kfas_module/module.prop`、`kfas_module/webroot/index.html`、`kfas_module/README.md`。
+  - **内容**：
+    - `customize.sh` 请求 KernelSU 热安装（`MODULE_HOT_INSTALL_REQUEST=true`、`MODULE_HOT_RUN_SCRIPT=hotinstall.sh`）；从旧版升级时由 KernelSU 替换活动模块并立即运行 `hotinstall.sh`，新版脚本和 WebUI 无需重启即可使用；不支持热安装的环境仍走常规重启流程。
+    - 启动服务与手动/安装期热重载共用 `kfas_reload.sh`；缺少 KFAS 内核接口时，开机路径恢复原有初始化：创建用户配置与日用标志、应用日用基线、记录 sysfs 缺失并以 0 正常退出；热重载路径则返回错误。热重载保留游戏名单、调度档位、调参配置与当前 `daily_enable`，开机路径继续将 `daily_enable` 归零。
+    - watcher 增加 `/dev/.kfas_watcher.lock` 单实例锁；热重载与 `kfas_ctl` 的 start/stop/restart 共享 `/dev/.kfas_reload.lock` 互斥；`start-watcher` 启动后检查存活并最多重试 3 次，`stop-watcher` 等待退出并可升级为 kill -9，重载中断/失败由 trap 恢复 watcher。
+    - WebUI 设置页保留“热重载模块”按钮，热重载调用超时 30 秒；探针/启动失败、锁冲突等返回非 0 并将原因显示在错误提示中。
+  - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；既有 watcher 隔离断言 84 项、主循环集成测试 3 项通过；热重载状态/锁/开机兼容测试 43 项、`kfas_ctl` 启动存活与单实例测试 16 项、实际脚本热重载集成测试 11 项全部通过；`node --check` 校验 WebUI 内联脚本通过；`customize.sh` 热安装声明与 `hotinstall.sh` 成功/失败路径已验证。待 Codex 复核；真机未部署。
+  - **回退**：回退本项改动即可移除热重载/热安装入口并恢复原启动服务实现。
 
 ### 2026-12-17
 

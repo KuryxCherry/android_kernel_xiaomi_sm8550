@@ -10,6 +10,8 @@ LOG_FILE="$USER_DIR/kfas_error.log"
 BG_FILTER_NODE="/proc/sys/walt/sched_bg_prio_filter"
 DAILY_SCHED_FLAG="/dev/.kfas_daily_sched"
 DAILY_MODE_FLAG="/dev/.kfas_daily_mode"
+LOCK_DIR="/dev/.kfas_reload.lock"
+LOCK_HELD=0
 
 mkdir -p "$USER_DIR"
 [ -f "$GAMES_CONF" ] || [ ! -f "$MODDIR/games.conf" ] || cp -af "$MODDIR/games.conf" "$GAMES_CONF"
@@ -60,6 +62,107 @@ persist_tune() {
     awk -v k="$key" '$1 != k { print }' "$TUNING_CONF" > "$tmp"
     printf '%s %s\n' "$key" "$val" >> "$tmp"
     mv -f "$tmp" "$TUNING_CONF"
+}
+
+runtime_lock_acquire() {
+    if [ "${KFAS_INTERNAL_LOCK:-0}" = "1" ]; then
+        return 0
+    fi
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || { rm -rf "$LOCK_DIR" 2>/dev/null; return 1; }
+        LOCK_HELD=1
+        return 0
+    fi
+    _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    if [ -z "$_rlpid" ]; then
+        sleep 0.1
+        _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    fi
+    if [ -n "$_rlpid" ] && kill -0 "$_rlpid" 2>/dev/null; then
+        _rlcmd=$(tr '\0' ' ' < "/proc/$_rlpid/cmdline" 2>/dev/null)
+        case "$_rlcmd" in
+            *kfas_reload.sh*|*kfas_ctl.sh*) return 1 ;;
+        esac
+    fi
+    rm -rf "$LOCK_DIR" 2>/dev/null
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || { rm -rf "$LOCK_DIR" 2>/dev/null; return 1; }
+        LOCK_HELD=1
+        return 0
+    fi
+    return 1
+}
+
+runtime_lock_release() {
+    if [ "$LOCK_HELD" = "1" ]; then
+        _rlpid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+        [ "$_rlpid" = "$$" ] && rm -rf "$LOCK_DIR" 2>/dev/null
+        LOCK_HELD=0
+    fi
+}
+
+trap runtime_lock_release EXIT
+
+watcher_pids() {
+    ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}'
+}
+
+watcher_running() {
+    [ -n "$(watcher_pids)" ]
+}
+
+stop_watcher() {
+    _wpids=$(watcher_pids)
+    if [ -n "$_wpids" ]; then
+        for _wpid in $_wpids; do
+            [ "$_wpid" != "$$" ] && [ "$_wpid" != "$PPID" ] || continue
+            for _child in $(ps -ef 2>/dev/null | awk -v pp="$_wpid" '$3 == pp {print $2}'); do
+                kill "$_child" 2>/dev/null || true
+            done
+            kill "$_wpid" 2>/dev/null || true
+        done
+        _tries=0
+        while [ "$_tries" -lt 20 ]; do
+            sleep 0.1
+            _wpids=$(watcher_pids)
+            [ -z "$_wpids" ] && break
+            _tries=$((_tries + 1))
+        done
+        if [ -n "$_wpids" ]; then
+            for _wpid in $_wpids; do
+                [ "$_wpid" != "$$" ] && [ "$_wpid" != "$PPID" ] && kill -9 "$_wpid" 2>/dev/null || true
+            done
+            sleep 0.2
+            _wpids=$(watcher_pids)
+        fi
+    fi
+    rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* /dev/.kfas_cfg_* /data/local/tmp/.kfas_cfg_* 2>/dev/null || true
+    [ -z "$_wpids" ]
+}
+
+start_watcher() {
+    [ -d "$KFAS_DIR" ] || { echo "KFAS kernel not active" >&2; return 1; }
+    if watcher_running; then
+        return 0
+    fi
+    _try=0
+    while [ "$_try" -lt 3 ]; do
+        _try=$((_try + 1))
+        setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &
+        _wait=0
+        while [ "$_wait" -lt 15 ]; do
+            sleep 0.1
+            _wait=$((_wait + 1))
+            if watcher_running; then
+                sleep 0.3
+                if watcher_running; then
+                    return 0
+                fi
+            fi
+        done
+    done
+    echo "failed to start kfas_watcher.sh" >&2
+    return 1
 }
 
 cmd="$1"
@@ -279,8 +382,13 @@ list-apps)
     ;;
 
 resolve-probes)
+    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
     [ -d "$KFAS_DIR" ] || { echo "KFAS kernel not active" >&2; exit 1; }
     sh "$MODDIR/kfas_resolve_probes.sh"
+    ;;
+
+hot-reload)
+    sh "$MODDIR/kfas_reload.sh" hot
     ;;
 
 detach)
@@ -290,26 +398,22 @@ detach)
     ;;
 
 restart-watcher)
-    wpids=$(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}')
-    for p in $wpids; do
-        [ "$p" != "$$" ] && [ "$p" != "$PPID" ] || continue
-        for c in $(ps -ef 2>/dev/null | awk -v pp="$p" '$3 == pp {print $2}'); do
-            kill "$c" 2>/dev/null || true
-        done
-        kill "$p" 2>/dev/null || true
-    done
-    sleep 0.2
-    for p in $(ps -ef 2>/dev/null | awk '$NF ~ /kfas_watcher\.sh$/ {print $2}'); do
-        [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill -9 "$p" 2>/dev/null || true
-    done
-    rm -f /dev/.kfas_ev_* /data/local/tmp/.kfas_ev_* /dev/.kfas_cfg_* /data/local/tmp/.kfas_cfg_* 2>/dev/null || true
-    if [ -d "$KFAS_DIR" ]; then
-        setsid sh "$MODDIR/kfas_watcher.sh" </dev/null >/dev/null 2>&1 &
-        echo "restarted"
-    else
-        echo "KFAS kernel not active" >&2
-        exit 1
-    fi
+    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
+    stop_watcher || exit 1
+    start_watcher || exit 1
+    echo "restarted"
+    ;;
+
+stop-watcher)
+    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
+    stop_watcher || exit 1
+    echo "stopped"
+    ;;
+
+start-watcher)
+    runtime_lock_acquire || { echo "KFAS runtime operation already in progress" >&2; exit 1; }
+    start_watcher || exit 1
+    echo "started"
     ;;
 
 apply-saved)
@@ -333,7 +437,7 @@ apply-saved)
     ;;
 
 *)
-    echo "usage: kfas_ctl.sh <snapshot|bg-filter|daily-sched|daily-mode|set|tune|reset-tuning|game-set|game-del|list-apps|resolve-probes|detach|restart-watcher|apply-saved>" >&2
+    echo "usage: kfas_ctl.sh <snapshot|bg-filter|daily-sched|daily-mode|set|tune|reset-tuning|game-set|game-del|list-apps|resolve-probes|hot-reload|detach|restart-watcher|stop-watcher|start-watcher|apply-saved>" >&2
     exit 1
     ;;
 esac
