@@ -53,8 +53,8 @@
 
 - **KFAS Controller `v1.6.1` 挂载恢复修复**：
   - **改动文件**：`kfas_module/kfas_watcher.sh`、`kfas_module/kfas_resolve_probes.sh`、`kfas_module/module.prop`、`kfas_module/customize.sh`、`kfas_module/README.md`、`CHANGELOG_CUSTOM.md`。
-  - **内容**：watcher 改为单主循环事件驱动，使用 FIFO + `read -t` 超时重试（0.25/0.5/1/2s，首次 + 4 次上限）；每次挂载/重试重新查询亮屏、真实前台、KFAS 总开关、内核 `target` 与 `status.active`；失败终局记录首次 PID、错误和尝试次数。切包、熄屏、事件流断开取消旧 attach；启动/重连/亮屏对照内核实际 target 与前台；清理失败或 target 读取失败保留待清理状态并限次重试，不误清新目标；恢复 daily 场景不依赖 `CUR_KIND`；移除原 `wait_pid` 的阻塞等待；`kfas_resolve_probes.sh` 写入失败返回非 0。用户态修复，不修改内核挂载判定。
-  - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；Android `/system/bin/sh` 隔离模拟 69 项断言通过，完整主循环集成测试覆盖首次挂载、logcat 断流后重连清理；真机未部署。
+  - **内容**：watcher 改为单主循环事件驱动，使用 FIFO + `read -t` 超时重试（0.25/0.5/1/2s，首次 + 4 次上限）；每次挂载/重试重新查询亮屏、真实前台、KFAS 总开关、内核 `target` 与 `status.active`；失败终局记录首次 PID、错误和尝试次数。切包、熄屏、事件流断开取消旧 attach；启动/重连/亮屏对照内核实际 target 与前台；清理失败或 target 读取失败保留待清理状态并限次重试，不误清新目标；未知 active 不清理现有目标，无清理快照时不把后来出现的新目标写零；当前前台游戏自己的活跃 target 直接接管复用；恢复 daily 场景不依赖 `CUR_KIND`；移除原 `wait_pid` 的阻塞等待；`kfas_resolve_probes.sh` 写入失败返回非 0。用户态修复，不修改内核挂载判定。
+  - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；Android `/system/bin/sh` 隔离模拟 78 项断言通过，完整主循环集成测试 3 项通过，覆盖首次挂载、logcat 断流后重连清理；Codex 最终复核通过；真机未部署。
   - **回退**：回退本项提交即可恢复上一版 `kfas_module` 脚本与 `v1.6.0` 版本号。
 
 ### 2026-12-17

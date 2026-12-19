@@ -352,6 +352,10 @@ try_clear_target() {
         _last_cleanup_err="target_changed=$_tct"
         return 2
     fi
+    if [ "$PEND" = "cleanup" ] && [ -z "$CLEAN_PID" ]; then
+        _last_cleanup_err="target_without_snapshot=$_tct"
+        return 2
+    fi
     CLEAN_PID="$_tct"
     CLEAN_FORCE=1
     _twerr=$( { /system/bin/printf '0\n' > "$KFAS_TARGET"; } 2>&1 )
@@ -633,9 +637,17 @@ sync_foreground() {
                 return
                 ;;
         esac
+        _s_act="0"
+        if [ "$_s_tgt" != "0" ]; then
+            _s_act=$(kernel_active_state)
+            if [ "$_s_act" = "unknown" ]; then
+                schedule_sync "active_unknown"
+                return
+            fi
+        fi
         if [ "$CUR_KIND" = "game" ] && [ "$CUR_PKG" = "$_s_fg" ] && \
            [ "$CUR_PID" != "0" ] && [ -d "/proc/$CUR_PID" ] && \
-           [ "$_s_tgt" = "$CUR_PID" ] && [ "$(kernel_active_state)" = "1" ]; then
+           [ "$_s_tgt" = "$CUR_PID" ] && [ "$_s_act" = "1" ]; then
             if [ "$SCENE_STATE" != "game" ]; then
                 enter_game_scene
             fi
@@ -644,7 +656,7 @@ sync_foreground() {
             fi
             return
         fi
-        if [ "$_s_tgt" != "0" ] && [ "$(kernel_active_state)" = "1" ]; then
+        if [ "$_s_tgt" != "0" ] && [ "$_s_act" = "1" ]; then
             _s_pids=$(pidof "$_s_fg" 2>/dev/null)
             case " $_s_pids " in
                 *" $_s_tgt "*)
