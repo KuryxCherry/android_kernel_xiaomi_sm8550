@@ -288,7 +288,9 @@ schedule_sync() {
     fi
     FAILS=$((FAILS + 1))
     if [ "$FAILS" -ge 5 ]; then
-        log_err "watcher: sync failed reason=$_ssr attempts=$FAILS"
+        if [ "$_ssr" != "focus_unknown" ]; then
+            log_err "watcher: sync failed reason=$_ssr attempts=$FAILS"
+        fi
         clear_pending
         return
     fi
@@ -752,8 +754,9 @@ dispatch_event() {
 }
 
 query_focused_pkg() {
-    pkg=$(dumpsys window displays 2>/dev/null | awk '
-        /mCurrentFocus=Window\{/ {
+    _qf=$(dumpsys window displays 2>/dev/null | awk '
+        /mCurrentFocus/ {
+            found = 1
             for (i = 1; i <= NF; i++) {
                 if ($i ~ /^[a-zA-Z0-9._-]+\//) {
                     sub(/\/.*/, "", $i)
@@ -761,10 +764,39 @@ query_focused_pkg() {
                     exit
                 }
             }
-        }')
-    if [ -z "$pkg" ]; then
-        pkg=$(dumpsys activity activities 2>/dev/null | awk '
-            /mResumedActivity|topResumedActivity/ {
+        }
+        END { if (!found) print "__QF_NO_FOCUS_LINE__" }')
+    if [ "$_qf" = "__QF_NO_FOCUS_LINE__" ]; then
+        _qf=$(dumpsys window 2>/dev/null | awk '
+            /mCurrentFocus/ {
+                found = 1
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^[a-zA-Z0-9._-]+\//) {
+                        sub(/\/.*/, "", $i)
+                        print $i
+                        exit
+                    }
+                }
+            }
+            END { if (!found) print "__QF_NO_FOCUS_LINE__" }')
+    fi
+    if [ "$_qf" = "__QF_NO_FOCUS_LINE__" ]; then
+        _qf=$(dumpsys activity activities 2>/dev/null | awk '
+            /mResumedActivity|topResumedActivity|ResumedActivity/ {
+                found = 1
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^[a-zA-Z0-9._-]+\//) {
+                        sub(/\/.*/, "", $i)
+                        print $i
+                        exit
+                    }
+                }
+            }
+            END { if (!found) print "__QF_NO_FOCUS_LINE__" }')
+    fi
+    if [ "$_qf" = "__QF_NO_FOCUS_LINE__" ]; then
+        _qf=$(dumpsys activity top 2>/dev/null | awk '
+            /^[ \t]*ACTIVITY / {
                 for (i = 1; i <= NF; i++) {
                     if ($i ~ /^[a-zA-Z0-9._-]+\//) {
                         sub(/\/.*/, "", $i)
@@ -774,7 +806,10 @@ query_focused_pkg() {
                 }
             }')
     fi
-    printf '%s\n' "$pkg"
+    if [ "$_qf" = "__QF_NO_FOCUS_LINE__" ]; then
+        _qf=""
+    fi
+    printf '%s\n' "$_qf"
 }
 
 make_event_fifo() {
