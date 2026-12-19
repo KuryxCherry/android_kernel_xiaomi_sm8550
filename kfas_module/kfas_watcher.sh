@@ -7,6 +7,8 @@ MODDIR="${0%/*}"
 CFG="/sdcard/Android/kfas/games.conf"
 KFAS_DIR="/sys/kernel/kfas"
 KFAS_TARGET="$KFAS_DIR/target"
+KFAS_STATUS="$KFAS_DIR/status"
+KFAS_ENABLE="$KFAS_DIR/enable"
 KFAS_DAILY_PID="$KFAS_DIR/daily_pid"
 KFAS_DAILY_EN="$KFAS_DIR/daily_enable"
 DAILY_SCHED_FLAG="/dev/.kfas_daily_sched"
@@ -27,6 +29,21 @@ GAMES_CACHE=""
 GAMES_LOADED=0
 FOUND_FPS=""
 DAILY_EN_VAL="0"
+SCREEN="unknown"
+FG=""
+PEND=""
+WANT_PKG=""
+WANT_FPS=""
+FAILS=0
+DELAY=""
+FIRST_PID=""
+LAST_PID=""
+FIRST_ERR=""
+WRITES=0
+CLEAN_PID=""
+CLEAN_FORCE=0
+CLEAN_ERR=""
+SYNC_REASON=""
 
 cleanup_watcher() {
     [ -n "$LPID" ] && kill "$LPID" 2>/dev/null
@@ -151,7 +168,7 @@ enter_game_scene() {
 
 enter_daily_scene() {
     read_daily_sched
-    if [ "$DAILY_SCHED_VAL" = "1" ] && [ "$SCENE_STATE" = "game" ]; then
+    if [ "$DAILY_SCHED_VAL" = "1" ] && { [ "$SCENE_STATE" = "game" ] || [ "$1" = "force" ]; }; then
         read_daily_mode
         sh "$MODDIR/kfas_daily.sh" mode-daily "$DAILY_MODE_VAL" 2>/dev/null || true
         SCENE_STATE="daily"
@@ -181,94 +198,545 @@ is_daily_excluded() {
     esac
 }
 
-detach_all() {
-    if [ "$CUR_KIND" = "game" ] && [ "$CUR_PID" != "0" ]; then
-        echo 0 > "$KFAS_TARGET" 2>/dev/null
+clear_pending() {
+    PEND=""
+    WANT_PKG=""
+    WANT_FPS=""
+    FAILS=0
+    DELAY=""
+    FIRST_PID=""
+    LAST_PID=""
+    FIRST_ERR=""
+    WRITES=0
+    CLEAN_PID=""
+    CLEAN_FORCE=0
+    CLEAN_ERR=""
+    SYNC_REASON=""
+}
+
+kernel_enabled_state() {
+    _kes=$(cat "$KFAS_ENABLE" 2>/dev/null)
+    case "$_kes" in
+        0|1) printf '%s\n' "$_kes" ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+kernel_target_pid() {
+    _ktp=$(cat "$KFAS_TARGET" 2>/dev/null)
+    _ktprc=$?
+    if [ "$_ktprc" -ne 0 ]; then
+        printf 'unknown\n'
+        return
+    fi
+    _ktp=${_ktp%% *}
+    case "$_ktp" in
+        ''|*[!0-9]*) printf 'unknown\n' ;;
+        *) printf '%s\n' "$_ktp" ;;
+    esac
+}
+
+kernel_active_state() {
+    _kas=$(awk '/^version=/ {
+        for (i = 1; i <= NF; i++)
+            if ($i ~ /^active=/) {
+                sub(/^active=/, "", $i)
+                print $i
+                exit
+            }
+    }' "$KFAS_STATUS" 2>/dev/null)
+    case "$_kas" in
+        0|1) printf '%s\n' "$_kas" ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+kernel_game_attached() {
+    [ "$(kernel_target_pid)" = "$1" ] || return 1
+    [ "$(kernel_active_state)" = "1" ]
+}
+
+screen_query() {
+    _sq=$(dumpsys power 2>/dev/null | awk '/mWakefulness=/{print; exit}')
+    case "$_sq" in
+        *mWakefulness=Awake*) printf 'on\n' ;;
+        *mWakefulness=Asleep*|*mWakefulness=Dozing*) printf 'off\n' ;;
+        *) printf 'unknown\n' ;;
+    esac
+}
+
+schedule_sync() {
+    _ssr="$1"
+    if [ "$PEND" = "cleanup" ]; then
+        return
+    fi
+    if [ "$PEND" != "sync" ]; then
+        PEND="sync"
+        FAILS=0
+        DELAY=""
+        FIRST_PID=""
+        LAST_PID=""
+        FIRST_ERR=""
+        WRITES=0
+        CLEAN_PID=""
+        CLEAN_FORCE=0
+        CLEAN_ERR=""
+    fi
+    SYNC_REASON="$_ssr"
+    if [ -n "$DELAY" ]; then
+        return
+    fi
+    FAILS=$((FAILS + 1))
+    if [ "$FAILS" -ge 5 ]; then
+        log_err "watcher: sync failed reason=$_ssr attempts=$FAILS"
+        clear_pending
+        return
+    fi
+    case "$FAILS" in
+        1) DELAY=0.25 ;;
+        2) DELAY=0.5 ;;
+        3) DELAY=1 ;;
+        4) DELAY=2 ;;
+    esac
+}
+
+schedule_cleanup() {
+    _scerr="$1"
+    if [ "$PEND" != "cleanup" ]; then
+        PEND="cleanup"
+        FAILS=0
+        DELAY=""
+        CLEAN_ERR=""
+        SYNC_REASON=""
+        WANT_PKG=""
+        WANT_FPS=""
+        FIRST_PID=""
+        LAST_PID=""
+        FIRST_ERR=""
+        WRITES=0
+    fi
+    if [ -z "$CLEAN_ERR" ] && [ -n "$_scerr" ]; then
+        CLEAN_ERR="$_scerr"
+    fi
+    if [ -n "$DELAY" ]; then
+        return
+    fi
+    FAILS=$((FAILS + 1))
+    if [ "$FAILS" -ge 5 ]; then
+        log_err "watcher: cleanup failed target=${CLEAN_PID:-unknown} attempts=$FAILS err=${CLEAN_ERR:-unknown}"
+        clear_pending
+        return
+    fi
+    case "$FAILS" in
+        1) DELAY=0.25 ;;
+        2) DELAY=0.5 ;;
+        3) DELAY=1 ;;
+        4) DELAY=2 ;;
+    esac
+}
+
+try_clear_target() {
+    _last_cleanup_err=""
+    _tct=$(kernel_target_pid)
+    case "$_tct" in
+        unknown)
+            CLEAN_FORCE=1
+            _last_cleanup_err="target_unknown"
+            return 1
+            ;;
+        0)
+            return 0
+            ;;
+    esac
+    if [ -n "$CLEAN_PID" ] && [ "$CLEAN_PID" != "$_tct" ]; then
+        _last_cleanup_err="target_changed=$_tct"
+        return 2
+    fi
+    CLEAN_PID="$_tct"
+    CLEAN_FORCE=1
+    _twerr=$( { /system/bin/printf '0\n' > "$KFAS_TARGET"; } 2>&1 )
+    _twrc=$?
+    if [ "$_twrc" -ne 0 ]; then
+        [ -n "$_twerr" ] || _twerr="write_rc=$_twrc"
+        _last_cleanup_err="$_twerr"
+        return 1
+    fi
+    _tafter=$(kernel_target_pid)
+    case "$_tafter" in
+        0)
+            return 0
+            ;;
+        unknown)
+            _last_cleanup_err="verify_unknown"
+            return 1
+            ;;
+        *)
+            if [ "$_tafter" = "$CLEAN_PID" ]; then
+                _last_cleanup_err="not_cleared"
+            else
+                _last_cleanup_err="target_changed=$_tafter"
+            fi
+            return 1
+            ;;
+    esac
+}
+
+finish_detach() {
+    if [ "$CLEAN_FORCE" = "1" ] || [ "$SCENE_STATE" = "game" ]; then
+        enter_daily_scene force
+    else
         enter_daily_scene
-    elif [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" != "0" ]; then
-        [ -w "$KFAS_DAILY_PID" ] && echo 0 > "$KFAS_DAILY_PID" 2>/dev/null
+    fi
+    if [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" != "0" ]; then
+        [ -w "$KFAS_DAILY_PID" ] && /system/bin/printf '0\n' > "$KFAS_DAILY_PID" 2>/dev/null
     fi
     CUR_KIND=""
     CUR_PID="0"
     CUR_PKG=""
+    clear_pending
 }
 
-wait_pid() {
-    pkg="$1"
-    tries=0
-    while [ "$tries" -lt 8 ]; do
-        pid=$(pidof "$pkg" 2>/dev/null | awk '{print $1}')
-        if [ -n "$pid" ]; then
-            printf '%s\n' "$pid"
-            return 0
-        fi
-        tries=$((tries + 1))
-        sleep 0.25
-    done
+detach_all() {
+    if [ "$PEND" = "attach" ] || [ "$PEND" = "sync" ]; then
+        clear_pending
+    fi
+    if [ "$PEND" = "cleanup" ]; then
+        return 1
+    fi
+    try_clear_target
+    _drc=$?
+    if [ "$_drc" -eq 0 ]; then
+        finish_detach
+        return 0
+    fi
+    if [ "$_drc" -eq 2 ]; then
+        clear_pending
+        schedule_sync "target_changed"
+        return 1
+    fi
+    schedule_cleanup "$_last_cleanup_err"
     return 1
 }
 
-attach_game() {
-    pkg="$1"
-    fps="$2"
-    [ "$CUR_KIND" = "daily" ] && detach_all
-    pid=$(wait_pid "$pkg") || { log_err "watcher: pidof failed for $pkg"; return; }
-
-    if [ "$CUR_KIND" = "game" ] && [ "$pid" = "$CUR_PID" ]; then
+cleanup_attempt() {
+    [ "$PEND" = "cleanup" ] || return
+    try_clear_target
+    _carc=$?
+    if [ "$_carc" -eq 0 ]; then
+        finish_detach
+        sync_foreground
         return
     fi
-
-    enter_game_scene
-    if echo "$pid $fps" > "$KFAS_TARGET" 2>/dev/null; then
-        CUR_KIND="game"
-        CUR_PKG="$pkg"
-        CUR_PID="$pid"
-    else
-        log_err "watcher: attach failed pkg=$pkg pid=$pid fps=$fps"
+    if [ "$_carc" -eq 2 ]; then
+        clear_pending
+        sync_foreground
+        return
     fi
+    schedule_cleanup "$_last_cleanup_err"
 }
 
-attach_daily() {
-    pkg="$1"
-    [ "$CUR_KIND" = "game" ] && detach_all
-    [ -w "$KFAS_DAILY_PID" ] || { detach_all; return; }
-    read_daily_enable
-    [ "$DAILY_EN_VAL" = "1" ] || { detach_all; return; }
+fail_attach_attempt() {
+    _fae="$1"
+    if [ -z "$FIRST_ERR" ] && [ -n "$_fae" ]; then
+        FIRST_ERR="$_fae"
+    fi
+    if [ -z "$FIRST_PID" ] && [ -n "$LAST_PID" ]; then
+        FIRST_PID="$LAST_PID"
+    fi
+    FAILS=$((FAILS + 1))
+    if [ "$FAILS" -ge 5 ]; then
+        _flp="${LAST_PID:-0}"
+        _fwrites="$WRITES"
+        _flast="$LAST_PID"
+        log_err "watcher: attach failed pkg=$WANT_PKG attempts=$FAILS writes=$WRITES first_pid=${FIRST_PID:-0} last_pid=$_flp err=${FIRST_ERR:-pidof_failed}"
+        clear_pending
+        _fat=$(kernel_target_pid)
+        if [ "$_fwrites" -gt 0 ] && [ -n "$_flast" ] && [ "$_fat" = "$_flast" ]; then
+            detach_all
+        fi
+        return
+    fi
+    case "$FAILS" in
+        1) DELAY=0.25 ;;
+        2) DELAY=0.5 ;;
+        3) DELAY=1 ;;
+        4) DELAY=2 ;;
+    esac
+}
 
-    if is_daily_excluded "$pkg"; then
+start_attach() {
+    [ "$PEND" = "cleanup" ] && return
+    PEND="attach"
+    WANT_PKG="$1"
+    WANT_FPS="$2"
+    FAILS=0
+    DELAY=""
+    FIRST_PID=""
+    LAST_PID=""
+    FIRST_ERR=""
+    WRITES=0
+    CLEAN_PID=""
+    CLEAN_FORCE=0
+    CLEAN_ERR=""
+    attach_attempt
+}
+
+attach_attempt() {
+    [ "$PEND" = "attach" ] || return
+    _a_screen=$(screen_query)
+    SCREEN="$_a_screen"
+    if [ "$_a_screen" = "off" ]; then
         detach_all
         return
     fi
-
-    pid=$(wait_pid "$pkg") || return
-    if [ "$CUR_KIND" = "daily" ] && [ "$pid" = "$CUR_PID" ]; then
+    if [ "$_a_screen" != "on" ]; then
+        schedule_sync "screen_unknown"
         return
     fi
+    _a_fg=$(query_focused_pkg)
+    if [ -z "$_a_fg" ]; then
+        schedule_sync "focus_unknown"
+        return
+    fi
+    FG="$_a_fg"
+    LAST_PKG="$_a_fg"
+    if [ "$_a_fg" != "$WANT_PKG" ]; then
+        clear_pending
+        sync_foreground
+        return
+    fi
+    _a_en=$(kernel_enabled_state)
+    case "$_a_en" in
+        0)
+            clear_pending
+            return
+            ;;
+        unknown)
+            schedule_sync "enable_unknown"
+            return
+            ;;
+    esac
+    _a_tgt=$(kernel_target_pid)
+    case "$_a_tgt" in
+        unknown)
+            schedule_sync "target_unknown"
+            return
+            ;;
+        0)
+            ;;
+        *)
+            if [ -z "$LAST_PID" ] || [ "$_a_tgt" != "$LAST_PID" ]; then
+                schedule_sync "target_changed"
+                return
+            fi
+            ;;
+    esac
+    _a_pid=$(pidof "$WANT_PKG" 2>/dev/null | awk '{print $1}')
+    if [ -z "$_a_pid" ]; then
+        fail_attach_attempt ""
+        return
+    fi
+    LAST_PID="$_a_pid"
+    _a_werr=$( { /system/bin/printf '%s %s\n' "$_a_pid" "$WANT_FPS" > "$KFAS_TARGET"; } 2>&1 )
+    _a_wrc=$?
+    WRITES=$((WRITES + 1))
+    if [ "$_a_wrc" -ne 0 ]; then
+        [ -n "$_a_werr" ] || _a_werr="write_rc=$_a_wrc"
+        fail_attach_attempt "$_a_werr"
+        return
+    fi
+    _a_tgt2=$(kernel_target_pid)
+    _a_act=$(kernel_active_state)
+    if [ "$_a_tgt2" = "$_a_pid" ] && [ "$_a_act" = "1" ]; then
+        enter_game_scene
+        CUR_KIND="game"
+        CUR_PKG="$WANT_PKG"
+        CUR_PID="$_a_pid"
+        clear_pending
+        return
+    fi
+    fail_attach_attempt "verify_target=$_a_tgt2,active=$_a_act"
+}
 
-    if echo "$pid" > "$KFAS_DAILY_PID" 2>/dev/null; then
+attach_daily() {
+    _dpkg="$1"
+    [ -n "$_dpkg" ] || return
+    [ -w "$KFAS_DAILY_PID" ] || return
+    read_daily_enable
+    if [ "$DAILY_EN_VAL" != "1" ] || is_daily_excluded "$_dpkg"; then
+        if [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" != "0" ]; then
+            if /system/bin/printf '0\n' > "$KFAS_DAILY_PID" 2>/dev/null; then
+                CUR_KIND=""
+                CUR_PID="0"
+                CUR_PKG=""
+            fi
+        fi
+        return
+    fi
+    _dpid=$(pidof "$_dpkg" 2>/dev/null | awk '{print $1}')
+    [ -n "$_dpid" ] || return
+    if [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" = "$_dpid" ]; then
+        return
+    fi
+    if /system/bin/printf '%s\n' "$_dpid" > "$KFAS_DAILY_PID" 2>/dev/null; then
         CUR_KIND="daily"
-        CUR_PKG="$pkg"
-        CUR_PID="$pid"
+        CUR_PKG="$_dpkg"
+        CUR_PID="$_dpid"
     fi
 }
 
-handle_pkg() {
-    pkg="$1"
-    [ -n "$pkg" ] || return
-    [ "$pkg" = "$CUR_PKG" ] && [ "$CUR_PID" != "0" ] && [ -d "/proc/$CUR_PID" ] && return
-
-    lookup_game_fps "$pkg"
+sync_foreground() {
+    if [ "$PEND" = "cleanup" ] || [ "$PEND" = "attach" ]; then
+        return
+    fi
+    _s_screen=$(screen_query)
+    SCREEN="$_s_screen"
+    if [ "$_s_screen" = "off" ]; then
+        if [ "$PEND" = "sync" ]; then
+            clear_pending
+        fi
+        FG=""
+        detach_all
+        return
+    fi
+    if [ "$_s_screen" != "on" ]; then
+        schedule_sync "screen_unknown"
+        return
+    fi
+    _s_fg=$(query_focused_pkg)
+    if [ -z "$_s_fg" ]; then
+        schedule_sync "focus_unknown"
+        return
+    fi
+    FG="$_s_fg"
+    LAST_PKG="$_s_fg"
+    _s_tgt=$(kernel_target_pid)
+    if [ "$_s_tgt" = "unknown" ]; then
+        schedule_sync "target_unknown"
+        return
+    fi
+    lookup_game_fps "$_s_fg"
     if [ -n "$FOUND_FPS" ]; then
-        attach_game "$pkg" "$FOUND_FPS"
-    else
-        [ "$CUR_KIND" = "game" ] && detach_all
-        read_daily_enable
-        if [ "$DAILY_EN_VAL" != "1" ]; then
-            [ "$CUR_PID" != "0" ] && detach_all
+        _s_en=$(kernel_enabled_state)
+        case "$_s_en" in
+            0)
+                if [ "$PEND" = "sync" ]; then
+                    clear_pending
+                fi
+                if [ "$CUR_KIND" != "" ] || [ "$_s_tgt" != "0" ]; then
+                    detach_all
+                fi
+                return
+                ;;
+            unknown)
+                schedule_sync "enable_unknown"
+                return
+                ;;
+        esac
+        if [ "$CUR_KIND" = "game" ] && [ "$CUR_PKG" = "$_s_fg" ] && \
+           [ "$CUR_PID" != "0" ] && [ -d "/proc/$CUR_PID" ] && \
+           [ "$_s_tgt" = "$CUR_PID" ] && [ "$(kernel_active_state)" = "1" ]; then
+            if [ "$SCENE_STATE" != "game" ]; then
+                enter_game_scene
+            fi
+            if [ "$PEND" = "sync" ]; then
+                clear_pending
+            fi
             return
         fi
-        attach_daily "$pkg"
+        if [ "$_s_tgt" != "0" ] && [ "$(kernel_active_state)" = "1" ]; then
+            _s_pids=$(pidof "$_s_fg" 2>/dev/null)
+            case " $_s_pids " in
+                *" $_s_tgt "*)
+                    if [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" != "0" ]; then
+                        [ -w "$KFAS_DAILY_PID" ] && /system/bin/printf '0\n' > "$KFAS_DAILY_PID" 2>/dev/null
+                    fi
+                    CUR_KIND="game"
+                    CUR_PKG="$_s_fg"
+                    CUR_PID="$_s_tgt"
+                    enter_game_scene
+                    if [ "$PEND" = "sync" ]; then
+                        clear_pending
+                    fi
+                    return
+                    ;;
+            esac
+        fi
+        if [ "$CUR_KIND" != "" ] || [ "$_s_tgt" != "0" ]; then
+            detach_all
+            if [ "$PEND" = "cleanup" ] || [ "$PEND" = "sync" ]; then
+                return
+            fi
+        fi
+        start_attach "$_s_fg" "$FOUND_FPS"
+        return
     fi
+    if [ "$CUR_KIND" = "game" ] || [ "$_s_tgt" != "0" ]; then
+        detach_all
+        if [ "$PEND" = "cleanup" ] || [ "$PEND" = "sync" ]; then
+            return
+        fi
+    fi
+    if [ "$PEND" = "sync" ]; then
+        clear_pending
+    fi
+    attach_daily "$_s_fg"
+}
+
+run_pending() {
+    case "$PEND" in
+        attach) attach_attempt ;;
+        sync) sync_foreground ;;
+        cleanup) cleanup_attempt ;;
+    esac
+}
+
+dispatch_event() {
+    _ev="$1"
+    case "$_ev" in
+        *screen_toggled*:*0*)
+            SCREEN="off"
+            FG=""
+            if [ "$PEND" = "attach" ] || [ "$PEND" = "sync" ]; then
+                clear_pending
+            fi
+            if [ "$PEND" != "cleanup" ]; then
+                detach_all
+            fi
+            ;;
+        *screen_toggled*:*1*)
+            SCREEN="on"
+            sync_foreground
+            ;;
+        *wm_set_resumed_activity*:*|*wm_resumed_activity*:*)
+            _epkg=""
+            case "$_ev" in
+                *'['*','*'/'*)
+                    _etmp=${_ev#*'['}
+                    _etmp=${_etmp%%/*}
+                    _epkg=${_etmp##*,}
+                    case "$_epkg" in
+                        ''|*[!a-zA-Z0-9._-]*) _epkg="" ;;
+                    esac
+                    ;;
+            esac
+            [ -n "$_epkg" ] || return
+            LAST_PKG="$_epkg"
+            if [ "$SCREEN" = "off" ]; then
+                return
+            fi
+            if [ "$PEND" = "cleanup" ]; then
+                return
+            fi
+            if [ "$PEND" = "attach" ]; then
+                if [ "$WANT_PKG" = "$_epkg" ]; then
+                    return
+                fi
+                clear_pending
+            fi
+            sync_foreground
+            ;;
+    esac
 }
 
 query_focused_pkg() {
@@ -323,42 +791,34 @@ while true; do
         screen_toggled:I > "$FIFO" 2>/dev/null &
     LPID=$!
 
-    while IFS= read -r line; do
-        case "$line" in
-            *screen_toggled*:*0*)
-                detach_all
+    exec 3<"$FIFO"
+    sync_foreground
+
+    while :; do
+        line=""
+        if [ -n "$DELAY" ]; then
+            IFS= read -r -t "$DELAY" line <&3
+        else
+            IFS= read -r line <&3
+        fi
+        _rrc=$?
+        case "$_rrc" in
+            0)
+                dispatch_event "$line"
                 ;;
-            *screen_toggled*:*1*)
-                if [ "$CUR_PID" = "0" ]; then
-                    if [ -n "$LAST_PKG" ]; then
-                        pkg="$LAST_PKG"
-                    else
-                        pkg=$(query_focused_pkg)
-                        [ -n "$pkg" ] && LAST_PKG="$pkg"
-                    fi
-                    [ -n "$pkg" ] && handle_pkg "$pkg"
-                fi
+            142)
+                [ -n "$DELAY" ] || break
+                DELAY=""
+                run_pending
                 ;;
-            *wm_set_resumed_activity*:*|*wm_resumed_activity*:*)
-                # Format: I/wm_set_resumed_activity( 2007): [0,com.pkg/.Activity,...]
-                case "$line" in
-                    *'['*','*'/'*)
-                        _tmp=${line#*'['}
-                        _tmp=${_tmp%%/*}
-                        pkg=${_tmp##*,}
-                        case "$pkg" in
-                            ''|*[!a-zA-Z0-9._-]*) pkg="" ;;
-                        esac
-                        ;;
-                    *) pkg="" ;;
-                esac
-                if [ -n "$pkg" ]; then
-                    LAST_PKG="$pkg"
-                    handle_pkg "$pkg"
-                fi
+            *)
+                break
                 ;;
         esac
-    done < "$FIFO"
+    done
+    exec 3<&-
+
+    clear_pending
 
     if [ -n "$LPID" ]; then
         kill "$LPID" 2>/dev/null || true

@@ -1,6 +1,6 @@
 id=kfas_ctrl
 name=KFAS Controller
-version=v1.6.0
-versionCode=10600
+version=v1.6.1
+versionCode=10601
 author=KuryxCherry
-description=Separate 4-mode Game KFAS + 4-mode Touch-Driven Daily WALT/FreqQoS/DDR scheduler (zero persistent mount leak), libgui ELF offset resolver, kernel bg_prio_filter toggle, and KernelSU WebUI.
+description=Separate 4-mode Game KFAS + 4-mode Touch-Driven Daily WALT/FreqQoS/DDR scheduler (zero persistent mount leak), fail-safe game attach retry/state sync, libgui ELF offset resolver, kernel bg_prio_filter toggle, and KernelSU WebUI.

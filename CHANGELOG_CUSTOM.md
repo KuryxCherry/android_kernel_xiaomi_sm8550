@@ -22,7 +22,7 @@
 | **省电与唤醒** | **RCU_LAZY** 默认启用；**`CONFIG_KFENCE_DEFERRABLE=y`** 避免每 500ms 强唤醒空闲核；**省电工作队列**默认开启；唤醒/定时/PCI PME 省电微调；静默 AVC audit 与 Binder 调试日志 | `# CONFIG_RCU_LAZY_DEFAULT_OFF is not set`、`CONFIG_KFENCE_DEFERRABLE=y`、`CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y`、`security/lsm_audit.c`、`drivers/android/binder.c` |
 | **存储与文件系统** | Kconfig 无损直接指定默认 I/O 调度器（`CONFIG_DEFAULT_IOSCHED="ssg"`）与块预读（`CONFIG_DEFAULT_READ_AHEAD_KB=128`，仅规范开机 `init`/`vendor_init` 非零写入，开机后完全自由调整）；内置 **Samsung SSG**（含 cgroup 前后台浅队列限流适配与完整 RCU/refcount 保护）与 **ADIOS v3.3.0** I/O 调度器（默认开机启用 **SSG**，与 `bfq` / `adios` 共存且随时可热切换）；F2FS 拥塞停顿缓解、增大最小 fsync 块数、缩短紧急 GC 休眠；EROFS `z_erofs_pcluster_readmore()` 越界扫描修复；NTFS3 读写支持 | `block/blk.h`、`block/elevator.c`、`block/blk-sysfs.c`、`block/ssg-*.{c,h}`、`block/adios.c`、`fs/erofs/zdata.c`、`fs/f2fs/`、`CONFIG_NTFS3_FS=y` |
 | **调度优化** | 保持高通原生 `sched_walt` EAS 主干；合入 4 项 Linux 主线精准修复（去除 `do_idle()` 多余 `rmb()`、跳过 `rto_next_cpu()` 空推送、`migrate_misfit` 不污染均衡间隔、`_nohz_idle_balance` 升序小核优先）；移植高通上游 WALT 修复与增强（`scaling_min/max_freq` 立即生效、MVP `mutex` 锁队列插队、MVP 防饿死节流、跨核迁移无锁读 cycle counter 修复、`ttwu_pending` 跳过 `newidle` 扫描、`nohz` 定时器限定 active CPU、pipeline 负载均衡防碰撞与 RCU 修复）；下调小核 `DEFAULT_SILVER_RTG_BOOST_FREQ` 至 `787.2 MHz`、默认开启 `sched_conservative_pl=1` 并在 WALT 下锁定开机命令行 PELT 为 `1x`；保留原生同步 Binder `RTG<->RT` / `KFAS` MVP 继承并补齐空闲归还清理；新增运行时可调的后台优先级线程过滤（`/proc/sys/walt/sched_bg_prio_filter`，默认 `130` 即 `nice >= 10`），从 `uclamp_eff_get` 与 WALT 选核/均衡源头阻断 `top-app`/`foreground` cgroup 升压广播误伤后台杂项线程 | `kernel/sched/{idle,rt,fair,pelt}.c`、`kernel/sched/walt/{cpufreq_walt,mvp_locking,walt,walt_cfs,walt_lb,walt_halt,core_ctl,sysctl}.c`、`kernel/sched/walt/walt.h` |
-| **游戏控帧与日用触控调度（KFAS）** | 内置 **KFAS v1.4.0**（Kernel Frame-Aware Scheduler）：游戏态默认对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS`、线程分层放核与高通 L3/DDR 总线 DCVS；日用态内置 `kfas_touch.c` 四档触控调度状态机（`powersave` / `balance` / `performance` / `fast`，开机默认 `daily_sched_enable=0` 关闭），通过内核 `input_handler` 监听触屏按下/移动/抬起及保持定时器直接切换独立 `daily_max_req`/`daily_min_req`、WALT `up/down_rate_limit_us`/`hispeed_freq` 与引用计数 `sched_boost`，进出游戏自动原子挂起与恢复日用策略；保留 `daily_enable` 开机强制归零 | `drivers/kfas/`、`include/linux/kfas.h`、`kernel/sched/walt/{walt,cpufreq_walt}.c`、`kfas_module/`（`v1.6.0`）、`CONFIG_KFAS=y` |
+| **游戏控帧与日用触控调度（KFAS）** | 内置 **KFAS v1.4.0**（Kernel Frame-Aware Scheduler）：游戏态默认对名单内前台游戏进程幂等挂载 `libgui` `queueBuffer`/`dequeueBuffer` uprobe，闭环协同三簇 `FreqQoS`、线程分层放核与高通 L3/DDR 总线 DCVS；日用态内置 `kfas_touch.c` 四档触控调度状态机（`powersave` / `balance` / `performance` / `fast`，开机默认 `daily_sched_enable=0` 关闭），通过内核 `input_handler` 监听触屏按下/移动/抬起及保持定时器直接切换独立 `daily_max_req`/`daily_min_req`、WALT `up/down_rate_limit_us`/`hispeed_freq` 与引用计数 `sched_boost`，进出游戏自动原子挂起与恢复日用策略；保留 `daily_enable` 开机强制归零 | `drivers/kfas/`、`include/linux/kfas.h`、`kernel/sched/walt/{walt,cpufreq_walt}.c`、`kfas_module/`（`v1.6.1`）、`CONFIG_KFAS=y` |
 | **进程冻结（墓碑）** | 内建 **Re-Kernel v11.7**（Generic Netlink，已合入写完成无锁计数快路径、Binder 事务快速退出与栈清零下沉、Netfilter 空名单零开销直放行、GENL 监听者门控、异步清理降级容错，以及异步 Binder 清理运行时开关、状态查询与主动清理命令） | `drivers/rekernel/`、`CONFIG_REKERNEL=y` |
 | **架构与指令微调** | ARM64 `clear_page` 16 字节对齐、`copy_template` 流式预取、`list_lru` 无锁快路径 | `arch/arm64/lib/`、`mm/list_lru.c` |
 
@@ -50,6 +50,12 @@
   - deferred 提交成功后无论请求序号是否变化都按实际生效频率和当前时间更新 `confirmed_*`；仅序号匹配时才更新当前请求的 `next_freq`、pending 与重试标志，旧请求失败且序号已变化时不覆盖新请求。
   - `waltgov_update_freq()` 与 `waltgov_limits()` 的 fast-switch 成功分支均使用驱动返回的实际频率更新 `confirmed_*`；非 fast 分支的原 helper 语义已核对为 `__cpufreq_driver_target()` 关系选择一致。
   - **验证**：`git diff --check`、既有 `verify.py` 4 组静态回归通过；尚无内核编译、刷机或实机数据。
+
+- **KFAS Controller `v1.6.1` 挂载恢复修复**：
+  - **改动文件**：`kfas_module/kfas_watcher.sh`、`kfas_module/kfas_resolve_probes.sh`、`kfas_module/module.prop`、`kfas_module/customize.sh`、`kfas_module/README.md`、`CHANGELOG_CUSTOM.md`。
+  - **内容**：watcher 改为单主循环事件驱动，使用 FIFO + `read -t` 超时重试（0.25/0.5/1/2s，首次 + 4 次上限）；每次挂载/重试重新查询亮屏、真实前台、KFAS 总开关、内核 `target` 与 `status.active`；失败终局记录首次 PID、错误和尝试次数。切包、熄屏、事件流断开取消旧 attach；启动/重连/亮屏对照内核实际 target 与前台；清理失败或 target 读取失败保留待清理状态并限次重试，不误清新目标；恢复 daily 场景不依赖 `CUR_KIND`；移除原 `wait_pid` 的阻塞等待；`kfas_resolve_probes.sh` 写入失败返回非 0。用户态修复，不修改内核挂载判定。
+  - **验证**：`sh -n`、`bash -n`、`git diff --check` 通过；Android `/system/bin/sh` 隔离模拟 69 项断言通过，完整主循环集成测试覆盖首次挂载、logcat 断流后重连清理；真机未部署。
+  - **回退**：回退本项提交即可恢复上一版 `kfas_module` 脚本与 `v1.6.0` 版本号。
 
 ### 2026-12-17
 

@@ -11,7 +11,7 @@
 - **独立控制**：游戏档位、日用档位、名单与所有开关全部由内置 KernelSU WebUI 直接管理。
 
 ## 功能组成
-- **`kfas_watcher.sh`**：基于单条 `logcat -b events` 流的前台事件哨兵（零轮询 + 内存名单缓存 + 纯 shell 解析），日常非游戏切换零子进程派生、零存储读取，进出游戏自动切换全频/DDR/L3/cpuset 与 KFAS 挂载，息屏自动释放。
+- **`kfas_watcher.sh`**：基于单条 `logcat -b events` 流的前台事件哨兵（事件驱动零轮询 + 内存名单缓存 + 纯 shell 解析）。进入游戏时先校验真实前台、亮屏、KFAS 总开关和内核 `target`/`status.active`，挂载失败按 0.25/0.5/1/2 秒进行有次数上限的重试；切包、熄屏、事件流断开都会取消旧请求，启动/重连/亮屏主动同步内核目标与前台，失败后回滚日用场景。日常非游戏切换保持零常驻轮询，进出游戏自动切换全频/DDR/L3/cpuset 与 KFAS 挂载，息屏自动释放。
 - **`kfas_daily.sh`**：日用四档调度适配核心。自动识别内核态日用调度接口与旧内核回退路径，管理显示合成器 `/dev/cpuset/sf` 核组隔离、DDR/L3 带宽上限与无挂载泄露的 PowerHAL 护栏配置。
 - **`kfas_resolve_probes.sh`**：开机动态解析本机 `/system/lib64/libgui.so` 的 `Surface::hook_queueBuffer` 与 `Surface::hook_dequeueBuffer` ELF 偏移并写入 `/sys/kernel/kfas/probes`。
 - **`kfas_ctl.sh` & `webroot/`**：KernelSU Manager 原生三栏管理 WebUI，支持游戏与日用独立四档切换、游戏名单及目标帧率管理、分档参数热调持久化及内核 `sched_bg_prio_filter` 阈值调节。

@@ -69,5 +69,7 @@ for sym in \
 done
 
 [ -n "$Q_OFF" ] || exit 1
-echo "$LIB $Q_OFF $DQ_OFF" > "$KFAS_PROBES"
+if ! printf '%s %s %s\n' "$LIB" "$Q_OFF" "$DQ_OFF" > "$KFAS_PROBES"; then
+    exit 1
+fi
 echo "kfas: configured probes -> $LIB queue=$Q_OFF dequeue=$DQ_OFF"
