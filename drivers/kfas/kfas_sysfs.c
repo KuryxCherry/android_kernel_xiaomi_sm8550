@@ -592,7 +592,7 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 g_kfas.core_ctl_boosted ? 1 : 0);
 	len += scnprintf(buf + len, PAGE_SIZE - len,
 			 "dcvs: bridge=%d enabled=%d l3=%u/%u ddr=%u/%u\n",
-			 smp_load_acquire(&g_kfas.dcvs_ops) ? 1 : 0,
+			 g_kfas.dcvs_ops ? 1 : 0,
 			 READ_ONCE(g_kfas.dcvs_enable) ? 1 : 0,
 			 g_kfas.cur_l3_khz, g_kfas.dcvs_l3_max_khz,
 			 g_kfas.cur_ddr_khz, g_kfas.dcvs_ddr_max_khz);

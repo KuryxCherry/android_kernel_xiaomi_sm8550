@@ -25,7 +25,7 @@
 #include <linux/uprobes.h>
 #include <linux/workqueue.h>
 
-#define KFAS_VERSION		"1.4.0"
+#define KFAS_VERSION		"1.4.1-dev"
 
 #define KFAS_MAX_CLUSTERS	4
 #define KFAS_MAX_OPPS		64
@@ -232,10 +232,13 @@ struct kfas_state {
 	u32 nr_dequeue_offsets;
 	loff_t dequeue_offsets[2];
 
+	/* Game and daily assist are exclusive. Writers hold session + ctrl. */
+	struct task_struct *watched_leader;
+	bool exit_tp_active;
+
 	/* Active game session */
 	bool session_active;
 	pid_t target_pid;
-	atomic_t exiting_pid;
 	struct mm_struct *target_mm;
 	struct inode *probe_inode;
 	struct kfas_probe_slot probes[KFAS_MAX_PROBES];
@@ -300,9 +303,10 @@ struct kfas_state {
 	bool freq_inited;
 	struct thermal_zone_device *tz_cpu;
 
-	/* QCOM Bus DCVS (L3 / DDR) bridge */
+	/* QCOM Bus DCVS: ctrl_mutex covers ops, callbacks and both caches. */
 	const struct kfas_dcvs_ops *dcvs_ops;
 	bool dcvs_limits_ready;
+	bool dcvs_vote_valid;
 	u32 dcvs_l3_min_khz;
 	u32 dcvs_l3_max_khz;
 	u32 dcvs_ddr_min_khz;
@@ -326,7 +330,6 @@ struct kfas_state {
 	/* Daily non-game app thread assist */
 	bool daily_active;
 	pid_t daily_pid;
-	atomic_t exiting_daily_pid;
 	u32 daily_pass;
 	u32 daily_nr_crit;
 	u32 daily_nr_trash;
@@ -361,7 +364,9 @@ extern struct kfas_state g_kfas;
 /* kfas_main.c */
 int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps);
 void kfas_session_stop_locked(void);
-void kfas_schedule_exit_cleanup(pid_t tgid);
+struct task_struct *kfas_get_live_leader(pid_t pid);
+bool kfas_watch_leader_locked(struct task_struct *leader);
+void kfas_unwatch_leader_locked(void);
 const char *kfas_mode_name(enum kfas_mode mode);
 const char *kfas_bn_name(enum kfas_bottleneck bn);
 

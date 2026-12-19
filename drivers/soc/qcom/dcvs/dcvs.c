@@ -659,29 +659,8 @@ static const struct kfas_dcvs_ops kfas_qcom_dcvs_ops = {
 	.set_floor = kfas_dcvs_set_floor,
 };
 
-static void kfas_dcvs_bridge_register(void)
+static void kfas_dcvs_unregister_voters(void)
 {
-	if (kfas_dcvs_registered)
-		return;
-
-	if (qcom_dcvs_register_voter("kfas", DCVS_L3, DCVS_SLOW_PATH) == 0)
-		kfas_dcvs_l3_voter = true;
-	if (qcom_dcvs_register_voter("kfas", DCVS_DDR, DCVS_SLOW_PATH) == 0)
-		kfas_dcvs_ddr_voter = true;
-
-	if (kfas_dcvs_l3_voter || kfas_dcvs_ddr_voter) {
-		kfas_register_dcvs_ops(&kfas_qcom_dcvs_ops);
-		kfas_dcvs_registered = true;
-	}
-}
-
-static void kfas_dcvs_bridge_unregister(void)
-{
-	if (!kfas_dcvs_registered)
-		return;
-
-	kfas_unregister_dcvs_ops();
-	kfas_dcvs_set_floor(0, 0);
 	if (kfas_dcvs_l3_voter) {
 		qcom_dcvs_unregister_voter("kfas", DCVS_L3, DCVS_SLOW_PATH);
 		kfas_dcvs_l3_voter = false;
@@ -690,6 +669,40 @@ static void kfas_dcvs_bridge_unregister(void)
 		qcom_dcvs_unregister_voter("kfas", DCVS_DDR, DCVS_SLOW_PATH);
 		kfas_dcvs_ddr_voter = false;
 	}
+}
+
+static void kfas_dcvs_bridge_register(void)
+{
+	int ret;
+
+	if (kfas_dcvs_registered)
+		return;
+
+	if (qcom_dcvs_register_voter("kfas", DCVS_L3, DCVS_SLOW_PATH) == 0)
+		kfas_dcvs_l3_voter = true;
+	if (qcom_dcvs_register_voter("kfas", DCVS_DDR, DCVS_SLOW_PATH) == 0)
+		kfas_dcvs_ddr_voter = true;
+
+	if (!kfas_dcvs_l3_voter && !kfas_dcvs_ddr_voter)
+		return;
+
+	ret = kfas_register_dcvs_ops(&kfas_qcom_dcvs_ops);
+	if (ret) {
+		pr_warn("qcom_dcvs: KFAS registration failed: %d\n", ret);
+		kfas_dcvs_unregister_voters();
+		return;
+	}
+	kfas_dcvs_registered = true;
+}
+
+static void kfas_dcvs_bridge_unregister(void)
+{
+	if (!kfas_dcvs_registered)
+		return;
+
+	/* KFAS drains callbacks and releases its floor before returning. */
+	kfas_unregister_dcvs_ops();
+	kfas_dcvs_unregister_voters();
 	kfas_dcvs_registered = false;
 }
 #endif

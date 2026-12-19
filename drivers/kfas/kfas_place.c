@@ -214,11 +214,14 @@ struct task_struct *kfas_task_get_and_pid(pid_t tid, pid_t expected_tgid,
 	struct task_struct *t = NULL;
 
 	*out_pid = NULL;
+	lockdep_assert_held(&g_kfas.ctrl_mutex);
 	rcu_read_lock();
 	pid = find_pid_ns(tid, &init_pid_ns);
 	if (pid) {
 		t = pid_task(pid, PIDTYPE_PID);
-		if (t && pid_alive(t) && t->tgid == expected_tgid) {
+		if (t && pid_alive(t) && t->tgid == expected_tgid &&
+		    READ_ONCE(t->group_leader) == g_kfas.watched_leader &&
+		    !(READ_ONCE(t->flags) & PF_EXITING)) {
 			get_task_struct(t);
 			*out_pid = get_pid(pid);
 		} else {
@@ -454,8 +457,9 @@ static void kfas_place_pass_locked(bool urgent)
 
 	/* Phase 1: Snapshot thread group under RCU (no sleeping!) */
 	rcu_read_lock();
-	leader = pid_task(find_pid_ns(tgid, &init_pid_ns), PIDTYPE_PID);
-	if (leader && pid_alive(leader)) {
+	leader = g_kfas.watched_leader;
+	if (leader && pid_alive(leader) &&
+	    !(READ_ONCE(leader->flags) & PF_EXITING)) {
 		for_each_thread(leader, t) {
 			struct kfas_scan_entry *e;
 

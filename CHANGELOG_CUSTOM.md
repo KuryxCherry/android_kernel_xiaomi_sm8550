@@ -10,7 +10,7 @@
 ## 一、当前生效定制特性速查
 
 - **目标机型**：Redmi K60 Pro (`socrates`) 为主力，同时通过共享配置片段 `vendor/sm8550_custom_GKI.config` 一视同仁支持 `fuxi` / `nuwa` / `vermeer`（四款机型原生 `*_GKI.config` 均保持 100% 纯净 LineageOS 上游，合并零冲突）
-- **内核基线**：`Linux 5.15.226`（LineageOS 24.0 + `android13-5.15-lts`）
+- **内核基线**：`Linux 5.15.227`（LineageOS 24.0，最近合并 `android13-5.15`，`27bfe896953d`）
 - **工具链与安全特性**：AOSP Clang 22.0.2 (`r596125`) + `ThinLTO` + 完整保留 `CONFIG_CFI_CLANG` / `CONFIG_DEBUG_INFO_BTF`（无缝兼容 YukiSU / KernelSU LKM）
 - **CI 构建架构**：唯一规范构建入口 `.github/workflows/build_full_kernel.yml` + 独立脚本 `.github/scripts/{stage_modules.py,pack_anykernel.sh}` + 上游同步 `.github/workflows/sync_upstream.yml`
 - **打包方式**：三合一 AnyKernel3（按安全顺序同步刷入 `vendor_dlkm` EROFS + `boot` Image + `vendor_boot` ramdisk 模块，**不触碰 `init_boot`**，刷内核不掉 LKM Root）
@@ -29,6 +29,18 @@
 ---
 
 ## 二、详细变更日志（按时间倒序）
+
+### 2026-12-19（本地开发，未提交、未构建）
+
+- **KFAS `1.4.1-dev`**（基于 `27bfe896953d` 和已有的 5 文件草稿；上表仍列已提交的 `1.4.0`，用户态模块仍为 `v1.6.0`）。
+  - **总线**：`drivers/kfas/{kfas_main.c,kfas_freq.c,kfas_internal.h,kfas_sysfs.c}`、`include/linux/kfas.h`、`drivers/soc/qcom/dcvs/dcvs.c`。静态初始化 `ctrl_mutex`，使早期注册、帧内回调、撤销和缓存失效串行化；不同提供者须先注销再注册，注册失败只撤回本次创建的投票器。仅对成功的同值请求去重，失败后下次请求重试。未调整频率表、档位或温控阈值。
+  - **进程与线程**：`drivers/kfas/{kfas_main.c,kfas_internal.h,kfas_daily.c,kfas_place.c}`。游戏和日用辅助互斥持有进程主线程引用，退出工作核对当前对象和退出状态，而非仅核对数字 PID。若退出跟踪注册失败，拒绝挂载进程，保留独立日用触控接口。日用扫描保持最多 192 个存活线程，先过滤调度策略、受保护线程及非候选线程，再读取负载；无候选时归还既有约束。`daily_enable` 默认仍关闭。
+  - **验证边界**：仅补丁规范检查和 Python 模拟分支回归。待授权云端构建及刷入后，通过 `status` 的 `version=1.4.1-dev` 识别新代码，复核重复挂载、退出回收、游戏与触控切换、L3/DDR 释放。尚无实机帧率或功耗结论。
+  - **本轮回退**：在与本轮输出一致的工作树中，先 `git apply -R --check KFAS-1.4.1-dev-incremental.patch`，确认后反向应用同一增量补丁；保留本轮开始时的 5 文件草稿。不要混用基于干净 HEAD 的完整补丁。
+
+### 2026-12-17
+
+- **`27bfe896953d`** — 合并 `upstream/android13-5.15`，当前 `Makefile` 基线为 `5.15.227`；`b88ce549` 在 `.github/workflows/sync_upstream.yml` 增加对应上游选项。本条仅补记已有提交，未执行新的合并或构建。
 
 ### 2026-12-08
 

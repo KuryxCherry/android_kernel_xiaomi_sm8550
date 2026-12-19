@@ -20,7 +20,10 @@
 
 #define KFAS_IDLE_TIMEOUT_MS	1000
 
-struct kfas_state g_kfas;
+/* A built-in qcom_dcvs can register before our late_initcall. */
+struct kfas_state g_kfas = {
+	.ctrl_mutex = __MUTEX_INITIALIZER(g_kfas.ctrl_mutex),
+};
 
 const char *kfas_mode_name(enum kfas_mode mode)
 {
@@ -72,17 +75,39 @@ EXPORT_SYMBOL_GPL(kfas_unregister_walt_ops);
 
 int kfas_register_dcvs_ops(const struct kfas_dcvs_ops *ops)
 {
-	if (!ops)
+	int ret = 0;
+
+	if (!ops || !ops->get_limits || !ops->set_floor)
 		return -EINVAL;
-	smp_store_release(&g_kfas.dcvs_ops, ops);
-	pr_info("kfas: qcom_dcvs bridge registered\n");
-	return 0;
+
+	/* Unregister has no owner argument: never replace a live provider. */
+	mutex_lock(&g_kfas.ctrl_mutex);
+	if (!g_kfas.dcvs_ops) {
+		g_kfas.dcvs_ops = ops;
+		pr_info("kfas: qcom_dcvs bridge registered\n");
+	} else if (g_kfas.dcvs_ops != ops) {
+		ret = -EBUSY;
+	}
+	mutex_unlock(&g_kfas.ctrl_mutex);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(kfas_register_dcvs_ops);
 
 void kfas_unregister_dcvs_ops(void)
 {
-	smp_store_release(&g_kfas.dcvs_ops, NULL);
+	/* Drain callbacks and discard limits and votes in one critical section. */
+	mutex_lock(&g_kfas.ctrl_mutex);
+	kfas_freq_release_dcvs_locked();
+	g_kfas.dcvs_ops = NULL;
+	g_kfas.dcvs_limits_ready = false;
+	g_kfas.dcvs_vote_valid = false;
+	g_kfas.dcvs_l3_min_khz = 0;
+	g_kfas.dcvs_l3_max_khz = 0;
+	g_kfas.dcvs_ddr_min_khz = 0;
+	g_kfas.dcvs_ddr_max_khz = 0;
+	g_kfas.cur_l3_khz = 0;
+	g_kfas.cur_ddr_khz = 0;
+	mutex_unlock(&g_kfas.ctrl_mutex);
 }
 EXPORT_SYMBOL_GPL(kfas_unregister_dcvs_ops);
 
@@ -246,68 +271,94 @@ static void kfas_idle_work_fn(struct work_struct *work)
 	mutex_unlock(&g_kfas.ctrl_mutex);
 }
 
+static bool kfas_leader_live(struct task_struct *leader)
+{
+	return leader && pid_alive(leader) &&
+	       !(READ_ONCE(leader->flags) & PF_EXITING);
+}
+
+struct task_struct *kfas_get_live_leader(pid_t pid)
+{
+	struct task_struct *task, *leader = NULL;
+
+	rcu_read_lock();
+	task = pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID);
+	if (task && pid_alive(task))
+		leader = READ_ONCE(task->group_leader);
+	if (kfas_leader_live(leader))
+		get_task_struct(leader);
+	else
+		leader = NULL;
+	rcu_read_unlock();
+	return leader;
+}
+
+bool kfas_watch_leader_locked(struct task_struct *leader)
+{
+	lockdep_assert_held(&g_kfas.session_mutex);
+	lockdep_assert_held(&g_kfas.ctrl_mutex);
+	if (WARN_ON_ONCE(g_kfas.watched_leader))
+		return false;
+
+	WRITE_ONCE(g_kfas.watched_leader, leader);
+	/*
+	 * Order publication before testing PF_EXITING. Pairs with do_exit()'s
+	 * atomic_dec_and_test(&tsk->signal->live) between setting PF_EXITING
+	 * and the tracepoint's watch lookup. Either we see exit or it sees us.
+	 */
+	smp_mb();
+	if (!kfas_leader_live(leader)) {
+		WRITE_ONCE(g_kfas.watched_leader, NULL);
+		return false;
+	}
+	get_task_struct(leader);
+	return true;
+}
+
+void kfas_unwatch_leader_locked(void)
+{
+	struct task_struct *leader = g_kfas.watched_leader;
+
+	lockdep_assert_held(&g_kfas.session_mutex);
+	lockdep_assert_held(&g_kfas.ctrl_mutex);
+	WRITE_ONCE(g_kfas.watched_leader, NULL);
+	if (leader)
+		put_task_struct(leader);
+}
+
 static void kfas_exit_work_fn(struct work_struct *work)
 {
-	pid_t exited = atomic_xchg(&g_kfas.exiting_pid, 0);
-	pid_t exited_daily = atomic_xchg(&g_kfas.exiting_daily_pid, 0);
-
-	if (exited <= 0 && exited_daily <= 0)
-		return;
-
+	/* A queued exit can outlive its session, even across numeric PID reuse. */
 	mutex_lock(&g_kfas.session_mutex);
-	if (exited > 0 && g_kfas.session_active && g_kfas.target_pid == exited) {
-		pr_debug("kfas: target pid %d exited, auto-detaching\n", exited);
-		kfas_session_stop_locked();
-	}
-	if (exited_daily > 0 && g_kfas.daily_active &&
-	    READ_ONCE(g_kfas.daily_pid) == exited_daily) {
-		pr_debug("kfas: daily pid %d exited, auto-detaching\n",
-			 exited_daily);
-		kfas_daily_stop_locked();
+	if (g_kfas.watched_leader && !kfas_leader_live(g_kfas.watched_leader)) {
+		if (g_kfas.session_active)
+			kfas_session_stop_locked();
+		else if (g_kfas.daily_active)
+			kfas_daily_stop_locked();
 	}
 	mutex_unlock(&g_kfas.session_mutex);
 }
 
-void kfas_schedule_exit_cleanup(pid_t tgid)
-{
-	if (g_kfas.wq && tgid > 0 && tgid == READ_ONCE(g_kfas.target_pid)) {
-		atomic_set(&g_kfas.exiting_pid, tgid);
-		queue_work(g_kfas.wq, &g_kfas.exit_work);
-	}
-}
-
 static void kfas_tp_process_exit(void *data, struct task_struct *p)
 {
-	pid_t tgid = READ_ONCE(g_kfas.target_pid);
-	pid_t dtgid = READ_ONCE(g_kfas.daily_pid);
-
-	if (!thread_group_leader(p))
-		return;
-	if (tgid > 0 && p->pid == tgid) {
-		kfas_schedule_exit_cleanup(tgid);
-	} else if (dtgid > 0 && p->pid == dtgid && g_kfas.wq) {
-		atomic_set(&g_kfas.exiting_daily_pid, dtgid);
+	/* Compare only; the worker rechecks the current watch under the lock. */
+	if (unlikely(p == READ_ONCE(g_kfas.watched_leader)))
 		queue_work(g_kfas.wq, &g_kfas.exit_work);
-	}
 }
 
 int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 {
 	struct task_struct *leader;
+	struct mm_struct *target_mm;
 	u32 n_fps;
 	int ret;
 
 	if (!g_kfas.enabled)
 		return -EPERM;
+	if (!g_kfas.exit_tp_active)
+		return -EOPNOTSUPP;
 
-	rcu_read_lock();
-	leader = pid_task(find_pid_ns(pid, &init_pid_ns), PIDTYPE_PID);
-	if (leader && pid_alive(leader))
-		get_task_struct(leader);
-	else
-		leader = NULL;
-	rcu_read_unlock();
-
+	leader = kfas_get_live_leader(pid);
 	if (!leader)
 		return -ESRCH;
 
@@ -319,10 +370,11 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 	 * re-registering uprobes or resetting FEAS history on redundant attach
 	 * events; update candidate FPS list in place if it changed.
 	 */
-	if (g_kfas.session_active && g_kfas.target_mm &&
-	    READ_ONCE(g_kfas.target_pid) == leader->tgid) {
+	target_mm = READ_ONCE(g_kfas.target_mm);
+	if (g_kfas.session_active && g_kfas.watched_leader == leader &&
+	    target_mm && READ_ONCE(g_kfas.target_pid) == leader->tgid) {
 		struct mm_struct *mm = get_task_mm(leader);
-		bool same_mm = (mm && mm == g_kfas.target_mm);
+		bool same_mm = mm == target_mm;
 
 		if (mm)
 			mmput(mm);
@@ -358,6 +410,8 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 
 	mutex_lock(&g_kfas.ctrl_mutex);
 	ret = kfas_freq_ensure_init_locked();
+	if (!ret && !kfas_watch_leader_locked(leader))
+		ret = -ESRCH;
 	if (ret) {
 		mutex_unlock(&g_kfas.ctrl_mutex);
 		kfas_touch_resume_from_game();
@@ -367,7 +421,6 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 
 	g_kfas.nr_cand_fps = n_fps;
 	memcpy(g_kfas.cand_fps, fps_list, g_kfas.nr_cand_fps * sizeof(u32));
-	atomic_set(&g_kfas.exiting_pid, 0);
 	kfas_freq_reset_session_locked();
 	kfas_place_session_start_locked();
 	WRITE_ONCE(g_kfas.session_active, true);
@@ -375,31 +428,9 @@ int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps)
 
 	ret = kfas_uprobe_attach_locked(leader);
 	put_task_struct(leader);
-
-	if (ret) {
-		mutex_lock(&g_kfas.ctrl_mutex);
-		WRITE_ONCE(g_kfas.session_active, false);
-		WRITE_ONCE(g_kfas.rendering_active, false);
-		g_kfas.rescue_active = false;
-		mutex_unlock(&g_kfas.ctrl_mutex);
-
-		cancel_work_sync(&g_kfas.frame_work);
-		hrtimer_cancel(&g_kfas.pre_rescue_timer);
-		cancel_work_sync(&g_kfas.pre_rescue_work);
-		hrtimer_cancel(&g_kfas.rescue_timer);
-		cancel_work_sync(&g_kfas.rescue_work);
-		cancel_delayed_work_sync(&g_kfas.idle_work);
-		cancel_delayed_work_sync(&g_kfas.place_work);
-
-		mutex_lock(&g_kfas.ctrl_mutex);
-		kfas_place_session_stop_locked();
-		kfas_freq_release_limits_locked();
-		mutex_unlock(&g_kfas.ctrl_mutex);
-		kfas_touch_resume_from_game();
-		return ret;
-	}
-
-	return 0;
+	if (ret)
+		kfas_session_stop_locked();
+	return ret;
 }
 
 void kfas_session_stop_locked(void)
@@ -413,9 +444,11 @@ void kfas_session_stop_locked(void)
 	 *    ctrl_mutex (frame_work -> rescue_timer -> rescue_work order).
 	 * 3. Restore all FreqQoS, core_ctl, WALT pipeline, and uclamp state.
 	 */
-	kfas_uprobe_detach_locked();
+	if (g_kfas.target_mm || g_kfas.probe_inode)
+		kfas_uprobe_detach_locked();
 
 	mutex_lock(&g_kfas.ctrl_mutex);
+	kfas_unwatch_leader_locked();
 	WRITE_ONCE(g_kfas.session_active, false);
 	WRITE_ONCE(g_kfas.rendering_active, false);
 	g_kfas.rescue_active = false;
@@ -445,7 +478,6 @@ static int __init kfas_init(void)
 	int ret;
 
 	mutex_init(&g_kfas.session_mutex);
-	mutex_init(&g_kfas.ctrl_mutex);
 	raw_spin_lock_init(&g_kfas.frame_lock);
 	raw_spin_lock_init(&g_kfas.dq_lock);
 
@@ -477,14 +509,15 @@ static int __init kfas_init(void)
 	kfas_touch_init();
 
 	ret = register_trace_sched_process_exit(kfas_tp_process_exit, NULL);
+	g_kfas.exit_tp_active = !ret;
 	if (ret)
-		pr_warn("kfas: failed to register sched_process_exit (%d)\n",
-			ret);
+		pr_warn("kfas: exit trace unavailable (%d), PID tracking disabled\n", ret);
 
 	ret = kfas_sysfs_init();
 	if (ret) {
 		pr_err("kfas: sysfs init failed: %d\n", ret);
-		unregister_trace_sched_process_exit(kfas_tp_process_exit, NULL);
+		if (g_kfas.exit_tp_active)
+			unregister_trace_sched_process_exit(kfas_tp_process_exit, NULL);
 		kfas_touch_exit();
 		kfas_gpu_exit();
 		destroy_workqueue(g_kfas.wq);

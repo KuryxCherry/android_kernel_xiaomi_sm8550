@@ -178,25 +178,22 @@ static void kfas_init_thermal_zone_locked(void)
 
 static void kfas_dcvs_ensure_limits_locked(void)
 {
-	const struct kfas_dcvs_ops *ops;
 	u32 l3_min = 0, l3_max = 0, ddr_min = 0, ddr_max = 0;
 
-	if (g_kfas.dcvs_limits_ready)
+	lockdep_assert_held(&g_kfas.ctrl_mutex);
+	if (g_kfas.dcvs_limits_ready || !g_kfas.dcvs_ops)
 		return;
 
-	ops = smp_load_acquire(&g_kfas.dcvs_ops);
-	if (!ops || !ops->get_limits)
+	if (g_kfas.dcvs_ops->get_limits(&l3_min, &l3_max, &ddr_min, &ddr_max))
 		return;
 
-	if (ops->get_limits(&l3_min, &l3_max, &ddr_min, &ddr_max) == 0) {
-		g_kfas.dcvs_l3_min_khz = l3_min;
-		g_kfas.dcvs_l3_max_khz = l3_max;
-		g_kfas.dcvs_ddr_min_khz = ddr_min;
-		g_kfas.dcvs_ddr_max_khz = ddr_max;
-		g_kfas.dcvs_limits_ready = true;
-		pr_info("kfas: dcvs limits L3=%u..%u DDR=%u..%u kHz\n",
-			l3_min, l3_max, ddr_min, ddr_max);
-	}
+	g_kfas.dcvs_l3_min_khz = l3_min;
+	g_kfas.dcvs_l3_max_khz = l3_max;
+	g_kfas.dcvs_ddr_min_khz = ddr_min;
+	g_kfas.dcvs_ddr_max_khz = ddr_max;
+	g_kfas.dcvs_limits_ready = true;
+	pr_info("kfas: dcvs limits L3=%u..%u DDR=%u..%u kHz\n",
+		l3_min, l3_max, ddr_min, ddr_max);
 }
 
 int kfas_freq_ensure_init_locked(void)
@@ -356,21 +353,22 @@ static void kfas_cluster_set_limits(struct kfas_cluster *cl,
 
 static void kfas_dcvs_set_locked(u32 l3_khz, u32 ddr_khz)
 {
-	const struct kfas_dcvs_ops *ops;
-
-	if (l3_khz == g_kfas.cur_l3_khz && ddr_khz == g_kfas.cur_ddr_khz)
+	lockdep_assert_held(&g_kfas.ctrl_mutex);
+	if (!g_kfas.dcvs_ops)
 		return;
 
-	ops = smp_load_acquire(&g_kfas.dcvs_ops);
-	if (!ops || !ops->set_floor) {
-		g_kfas.cur_l3_khz = 0;
-		g_kfas.cur_ddr_khz = 0;
+	/* Only deduplicate a successful vote from this provider. */
+	if (g_kfas.dcvs_vote_valid && l3_khz == g_kfas.cur_l3_khz &&
+	    ddr_khz == g_kfas.cur_ddr_khz)
 		return;
-	}
 
-	if (ops->set_floor(l3_khz, ddr_khz) == 0) {
+	if (!g_kfas.dcvs_ops->set_floor(l3_khz, ddr_khz)) {
 		g_kfas.cur_l3_khz = l3_khz;
 		g_kfas.cur_ddr_khz = ddr_khz;
+		g_kfas.dcvs_vote_valid = true;
+	} else {
+		/* The slow path may have applied only one of the two votes. */
+		g_kfas.dcvs_vote_valid = false;
 	}
 }
 

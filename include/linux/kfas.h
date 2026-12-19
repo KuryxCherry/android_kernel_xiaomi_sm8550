@@ -22,6 +22,12 @@ struct kfas_walt_ops {
 				      int rtg_boost_freq);
 };
 
+/*
+ * Single provider; register/unregister may sleep. Both callbacks are required.
+ * After a successful registration keep the table, code and data alive until
+ * unregister returns. Callbacks run under the KFAS control mutex and must not
+ * re-enter KFAS. Do not hold callback locks while registering/unregistering.
+ */
 struct kfas_dcvs_ops {
 	int (*get_limits)(u32 *l3_min, u32 *l3_max,
 			  u32 *ddr_min, u32 *ddr_max);
