@@ -10,7 +10,7 @@
 ## 一、当前生效定制特性速查
 
 - **目标机型**：Redmi K60 Pro (`socrates`) 为主力，同时通过共享配置片段 `vendor/sm8550_custom_GKI.config` 一视同仁支持 `fuxi` / `nuwa` / `vermeer`（四款机型原生 `*_GKI.config` 均保持 100% 纯净 LineageOS 上游，合并零冲突）
-- **内核基线**：`Linux 5.15.227`（LineageOS 24.0，最近合并 `android13-5.15`，`27bfe896953d`）
+- **内核基线**：`Linux 5.15.227`（LineageOS 24.0，最近合并 `android13-5.15`，`0474b6fa89`）
 - **工具链与安全特性**：AOSP Clang 22.0.2 (`r596125`) + `ThinLTO` + 完整保留 `CONFIG_CFI_CLANG` / `CONFIG_DEBUG_INFO_BTF`（无缝兼容 YukiSU / KernelSU LKM）
 - **CI 构建架构**：唯一规范构建入口 `.github/workflows/build_full_kernel.yml` + 独立脚本 `.github/scripts/{stage_modules.py,pack_anykernel.sh}` + 上游同步 `.github/workflows/sync_upstream.yml`
 - **打包方式**：三合一 AnyKernel3（按安全顺序同步刷入 `vendor_dlkm` EROFS + `boot` Image + `vendor_boot` ramdisk 模块，**不触碰 `init_boot`**，刷内核不掉 LKM Root）
@@ -29,6 +29,13 @@
 ---
 
 ## 二、详细变更日志（按时间倒序）
+
+### 2026-12-23
+
+- **上游同步（GitHub Actions `sync_upstream.yml`，两次均无冲突合并成功；未触发新的编译）**
+  - `9036488adf` — 合并 `upstream/lineage-24.0`（`3373cfe4d8`，`drivers: fts_spi: Add ("unlikely") to the condition ("touch_task == NULL")`）。
+  - `0474b6fa89` — 合并 `upstream/android13-5.15`（`f0804c70c8`，含 `android13-5.15.227_r00` 合并；USB gadget `f_accessory`/`configfs` 加固与生命周期修复、`dma-buf heaps page_pool` 收缩器修复）；`Makefile` 基线保持 `5.15.227`，定制配置与 KFAS/Re-Kernel 源码未受影响。
+  - 外置模块仓库检查：LineageOS 上游无新增（`05be5de690` 已在库），CLO `KAILUA` 各子系统最新标签均已在基线内（graphics `r1-10600`、display `r1-14200`、camera `r1-11600`、video `r1-10700`、eva `r1-06500`、dataipa/WLAN 三件套 `r1-28400`），无需同步。Re-Kernel fork 相对上游 `Sakion-Team/Re-Kernel` 领先 2 个提交、无落后。
 
 ### 2026-12-19（本地开发，未提交、未构建）
 
