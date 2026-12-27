@@ -10,7 +10,7 @@
 ## 一、当前生效定制特性速查
 
 - **目标机型**：Redmi K60 Pro (`socrates`) 为主力，同时通过共享配置片段 `vendor/sm8550_custom_GKI.config` 一视同仁支持 `fuxi` / `nuwa` / `vermeer`（四款机型原生 `*_GKI.config` 均保持 100% 纯净 LineageOS 上游，合并零冲突）
-- **内核基线**：`Linux 5.15.227`（LineageOS 24.0，最近合并 `android13-5.15`，`0474b6fa89`）
+- **内核基线**：`Linux 5.15.227`（LineageOS 24.0，最近合并 `lineage-24.0`，`1f5c17ccc2`）
 - **工具链与安全特性**：AOSP Clang 22.0.2 (`r596125`) + `ThinLTO` + 完整保留 `CONFIG_CFI_CLANG` / `CONFIG_DEBUG_INFO_BTF`（无缝兼容 YukiSU / KernelSU LKM）
 - **CI 构建架构**：唯一规范构建入口 `.github/workflows/build_full_kernel.yml` + 独立脚本 `.github/scripts/{stage_modules.py,pack_anykernel.sh}` + 上游同步 `.github/workflows/sync_upstream.yml`
 - **打包方式**：三合一 AnyKernel3（按安全顺序同步刷入 `vendor_dlkm` EROFS + `boot` Image + `vendor_boot` ramdisk 模块，**不触碰 `init_boot`**，刷内核不掉 LKM Root）
@@ -29,6 +29,12 @@
 ---
 
 ## 二、详细变更日志（按时间倒序）
+
+### 2026-12-27
+
+- **上游同步（GitHub Actions `sync_upstream.yml`，`lineageos`，无冲突合并成功；未触发新的编译）**
+  - `1f5c17ccc2` — 合并 `upstream/lineage-24.0`（`b446c33e5f`，`drivers: input: touchscreen: fts_spi: Delete useless ("Makefile.rej") file`，仅删除残留补丁失败文件 `drivers/input/touchscreen/fts_spi/fts_lib/Makefile.rej`，无逻辑改动）。
+  - 其余上游检查无更新：ACK `android13-5.15` 仍为 `f0804c70c8`（已含）、LineageOS 模块 `05be5de690`、CLO `KAILUA` 各子系统最新标签与 Re-Kernel 上游均无新增。
 
 ### 2026-12-23
 
