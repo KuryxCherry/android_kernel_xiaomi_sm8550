@@ -30,6 +30,10 @@
 
 ## 二、详细变更日志（按时间倒序）
 
+### 2026-12-29
+
+- **CI 发布策略调整**（`.github/workflows/build_full_kernel.yml`）：`upload_release` 默认值改为 `true`（今后默认发布 GitHub Release）；仅当 `upload_release != true` 时才上传 Actions Artifact，产物放 Release 以避免占用 Actions 存储额度。本次未触发编译。
+
 ### 2026-12-27
 
 - **上游同步（GitHub Actions `sync_upstream.yml`，`lineageos`，无冲突合并成功；未触发新的编译）**

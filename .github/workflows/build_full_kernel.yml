@@ -62,9 +62,9 @@ on:
         default: "lineage-24.0"
         type: string
       upload_release:
-        description: "发布产物到 GitHub Releases"
+        description: "发布产物到 GitHub Releases（默认开启；产物放 Release，不占用 Actions Artifact 存储额度）"
         required: false
-        default: false
+        default: true
         type: boolean
       export_raw_images:
         description: "额外导出裸 Image 和 vendor_dlkm.img（默认关闭，避免与 AK3 刷入包重复）"
@@ -422,7 +422,8 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: 上传构建产物（Artifact）
+      - name: 上传构建产物（Artifact，仅未发布 Release 时）
+        if: ${{ !inputs.upload_release }}
         uses: actions/upload-artifact@v4
         with:
           name: full-ak3-sm8550-${{ steps.meta.outputs.device }}-${{ steps.meta.outputs.lto_mode }}-${{ steps.meta.outputs.short_sha }}
