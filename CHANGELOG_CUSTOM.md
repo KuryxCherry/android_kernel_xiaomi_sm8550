@@ -30,6 +30,10 @@
 
 ## 二、详细变更日志（按时间倒序）
 
+### 2026-12-30
+
+- **SELinux：补齐 `selinux_lsm_setattr` 符号（供 Kora selinux_clean 启用）**（`security/selinux/hooks.c`）：原 `selinux_setprocattr` 主体改名为 `static noinline int selinux_lsm_setattr(const char *name, void *value, size_t size)`（逻辑不变，`noinline` 防 LTO 内联掉符号），`selinux_setprocattr` 保留为薄包装调用它。不改结构体布局、LSM hook 表与导出符号，对 GKI/KMI/BTF 零影响。回退：`git revert <本提交>`。
+
 ### 2026-12-29
 
 - **CI 发布策略调整**（`.github/workflows/build_full_kernel.yml`）：`upload_release` 默认值改为 `true`（今后默认发布 GitHub Release）；仅当 `upload_release != true` 时才上传 Actions Artifact，产物放 Release 以避免占用 Actions 存储额度。本次未触发编译。

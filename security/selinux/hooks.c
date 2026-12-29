@@ -6553,7 +6553,11 @@ bad:
 	return error;
 }
 
-static int selinux_setprocattr(const char *name, void *value, size_t size)
+/*
+ * Keep the setprocattr implementation under the name used by newer Android
+ * kernels (6.12 LSM attribute path) so out-of-tree observers can resolve it.
+ */
+static noinline int selinux_lsm_setattr(const char *name, void *value, size_t size)
 {
 	struct task_security_struct *tsec;
 	struct cred *new;
@@ -6696,6 +6700,11 @@ static int selinux_setprocattr(const char *name, void *value, size_t size)
 abort_change:
 	abort_creds(new);
 	return error;
+}
+
+static int selinux_setprocattr(const char *name, void *value, size_t size)
+{
+	return selinux_lsm_setattr(name, value, size);
 }
 
 static int selinux_ismaclabel(const char *name)
