@@ -30,6 +30,10 @@
 
 ## 二、详细变更日志（按时间倒序）
 
+### 2026-12-31
+
+- **SELinux：暴露 `security_sid_to_context_core` / `security_context_to_sid_core` 符号（Kora 0.3.403 selinux_clean 真正必需的符号）**（`security/selinux/ss/services.c`、`security/selinux/include/security.h`）：两函数由 `static` 改为 `__visible noinline` 并在头文件补声明，使其进入 kallsyms，不被 ThinLTO 内联/消除。无逻辑改动。回退：`git revert <本提交>`。
+
 ### 2026-12-30
 
 - **SELinux：补齐 `selinux_lsm_setattr` 符号（供 Kora selinux_clean 启用）**（`security/selinux/hooks.c`）：原 `selinux_setprocattr` 主体改名为 `static noinline int selinux_lsm_setattr(const char *name, void *value, size_t size)`（逻辑不变，`noinline` 防 LTO 内联掉符号），`selinux_setprocattr` 保留为薄包装调用它。不改结构体布局、LSM hook 表与导出符号，对 GKI/KMI/BTF 零影响。回退：`git revert <本提交>`。

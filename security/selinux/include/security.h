@@ -477,4 +477,13 @@ extern void hashtab_cache_init(void);
 extern int security_sidtab_hash_stats(struct selinux_state *state, char *page);
 extern void selinux_nlmsg_init(void);
 
+/* Non-static wrappers kept visible for kallsyms (LTO-safe). */
+int security_sid_to_context_core(struct selinux_state *state, u32 sid,
+				 char **scontext, u32 *scontext_len, int force,
+				 int only_invalid);
+int security_context_to_sid_core(struct selinux_state *state,
+				 const char *scontext, u32 scontext_len,
+				 u32 *sid, u32 def_sid, gfp_t gfp_flags,
+				 int force);
+
 #endif /* _SELINUX_SECURITY_H_ */

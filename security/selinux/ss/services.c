@@ -1330,7 +1330,7 @@ const char *security_get_initial_sid_context(u32 sid)
 	return initial_sid_to_string[sid];
 }
 
-static int security_sid_to_context_core(struct selinux_state *state,
+__visible noinline int security_sid_to_context_core(struct selinux_state *state,
 					u32 sid, char **scontext,
 					u32 *scontext_len, int force,
 					int only_invalid)
@@ -1519,7 +1519,7 @@ out:
 	return rc;
 }
 
-static int security_context_to_sid_core(struct selinux_state *state,
+__visible noinline int security_context_to_sid_core(struct selinux_state *state,
 					const char *scontext, u32 scontext_len,
 					u32 *sid, u32 def_sid, gfp_t gfp_flags,
 					int force)
