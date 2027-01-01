@@ -428,7 +428,23 @@ finish_detach() {
         enter_daily_scene
     fi
     if [ "$CUR_KIND" = "daily" ] && [ "$CUR_PID" != "0" ]; then
-        [ -w "$KFAS_DAILY_PID" ] && /system/bin/printf '0\n' > "$KFAS_DAILY_PID" 2>/dev/null
+        _fd_err=""
+        if [ ! -w "$KFAS_DAILY_PID" ]; then
+            _fd_err="not_writable"
+        else
+            _fd_err=$( { /system/bin/printf '0\n' > "$KFAS_DAILY_PID"; } 2>&1 )
+            _fd_rc=$?
+            if [ "$_fd_rc" -eq 0 ]; then
+                _fd_err=""
+            elif [ -z "$_fd_err" ]; then
+                _fd_err="write_rc=$_fd_rc"
+            fi
+        fi
+        if [ -n "$_fd_err" ]; then
+            log_err "watcher: daily detach failed pid=$CUR_PID pkg=$CUR_PKG err=$_fd_err"
+            clear_pending
+            return 1
+        fi
     fi
     CUR_KIND=""
     CUR_PID="0"
@@ -446,7 +462,7 @@ detach_all() {
     try_clear_target
     _drc=$?
     if [ "$_drc" -eq 0 ]; then
-        finish_detach
+        finish_detach || return 1
         return 0
     fi
     if [ "$_drc" -eq 2 ]; then
@@ -463,7 +479,7 @@ cleanup_attempt() {
     try_clear_target
     _carc=$?
     if [ "$_carc" -eq 0 ]; then
-        finish_detach
+        finish_detach || return 1
         sync_foreground
         return
     fi
@@ -711,7 +727,7 @@ sync_foreground() {
             esac
         fi
         if [ "$CUR_KIND" != "" ] || [ "$_s_tgt" != "0" ]; then
-            detach_all
+            detach_all || return 1
             if [ "$PEND" = "cleanup" ] || [ "$PEND" = "sync" ]; then
                 return
             fi
@@ -720,7 +736,7 @@ sync_foreground() {
         return
     fi
     if [ "$CUR_KIND" = "game" ] || [ "$_s_tgt" != "0" ]; then
-        detach_all
+        detach_all || return 1
         if [ "$PEND" = "cleanup" ] || [ "$PEND" = "sync" ]; then
             return
         fi

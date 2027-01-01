@@ -253,9 +253,15 @@ static void kfas_rescue_work_fn(struct work_struct *work)
 
 static void kfas_idle_work_fn(struct work_struct *work)
 {
+	unsigned long flags;
+
 	mutex_lock(&g_kfas.ctrl_mutex);
 	if (g_kfas.session_active && g_kfas.rendering_active) {
+		raw_spin_lock_irqsave(&g_kfas.dq_lock, flags);
 		WRITE_ONCE(g_kfas.rendering_active, false);
+		g_kfas.dq_pre_deadline_ns = 0;
+		raw_spin_unlock_irqrestore(&g_kfas.dq_lock, flags);
+		g_kfas.rescue_deadline_ns = 0;
 		hrtimer_cancel(&g_kfas.pre_rescue_timer);
 		hrtimer_cancel(&g_kfas.rescue_timer);
 		g_kfas.rescue_active = false;
@@ -451,6 +457,7 @@ void kfas_session_stop_locked(void)
 	kfas_unwatch_leader_locked();
 	WRITE_ONCE(g_kfas.session_active, false);
 	WRITE_ONCE(g_kfas.rendering_active, false);
+	g_kfas.rescue_deadline_ns = 0;
 	g_kfas.rescue_active = false;
 	mutex_unlock(&g_kfas.ctrl_mutex);
 

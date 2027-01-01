@@ -91,11 +91,10 @@ static int kfas_dq_ret_handler(struct uprobe_consumer *uc,
 			       unsigned long func, struct pt_regs *regs)
 {
 	pid_t tgid = READ_ONCE(g_kfas.target_pid);
-	pid_t rtid = READ_ONCE(g_kfas.render_tid);
+	pid_t rtid;
 	pid_t tid;
 	u64 now, wait_ns, exec_now, pre_ns = 0;
 	unsigned long flags;
-	bool arm_pre = false;
 	int i;
 
 	if (!tgid || current->tgid != tgid)
@@ -123,7 +122,11 @@ static int kfas_dq_ret_handler(struct uprobe_consumer *uc,
 	 * Returning from dequeueBuffer marks the true CPU render start for
 	 * frame N. Anchor pre-deadline rescue on the dominant render thread.
 	 */
-	if (rtid > 0 && tid == rtid && READ_ONCE(g_kfas.rendering_active)) {
+	rtid = READ_ONCE(g_kfas.render_tid);
+	if (READ_ONCE(g_kfas.session_active) &&
+	    READ_ONCE(g_kfas.target_pid) == tgid &&
+	    rtid > 0 && tid == rtid &&
+	    READ_ONCE(g_kfas.rendering_active)) {
 		u32 fps = max_t(u32, 15U, READ_ONCE(g_kfas.locked_fps));
 		u64 budget_ns = div_u64(NSEC_PER_SEC, fps);
 
@@ -134,13 +137,10 @@ static int kfas_dq_ret_handler(struct uprobe_consumer *uc,
 		g_kfas.dq_start_exec_ns = exec_now;
 		g_kfas.dq_start_tid = tid;
 		g_kfas.dq_start_seq = (u32)atomic_read(&g_kfas.frame_seq);
-		arm_pre = true;
-	}
-	raw_spin_unlock_irqrestore(&g_kfas.dq_lock, flags);
-
-	if (arm_pre)
 		hrtimer_start(&g_kfas.pre_rescue_timer, ns_to_ktime(pre_ns),
 			      HRTIMER_MODE_REL);
+	}
+	raw_spin_unlock_irqrestore(&g_kfas.dq_lock, flags);
 	return 0;
 }
 

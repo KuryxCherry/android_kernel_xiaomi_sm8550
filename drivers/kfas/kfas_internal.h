@@ -176,9 +176,13 @@ struct kfas_managed_tid {
 	u32 delta_exec_us;
 	u32 uclamp_min;
 	u32 uclamp_max;
+	u32 orig_uclamp_min;
+	u32 orig_uclamp_max;
 	bool walt_pinned;
 	bool uclamp_applied;
 	bool orig_reset_on_fork;
+	bool orig_uclamp_min_defined;
+	bool orig_uclamp_max_defined;
 };
 
 struct kfas_topo {
@@ -286,6 +290,7 @@ struct kfas_state {
 	u32 win5_idx;
 	u32 win5_cnt;
 	u32 rescue_armed_seq;
+	u64 rescue_deadline_ns;
 	bool rescue_active;
 	u64 pre_frame_rescues;
 	u64 mid_frame_rescues;
@@ -427,18 +432,14 @@ struct task_struct *kfas_task_get_and_pid(pid_t tid, pid_t expected_tgid,
 					  struct pid **out_pid);
 const struct kfas_managed_tid *
 kfas_managed_find_prev(const struct kfas_managed_tid *arr, u32 nr, pid_t tid);
-static inline bool
-kfas_managed_orig_reset_on_fork(const struct kfas_managed_tid *prev,
-				struct pid *pid_ref,
-				const struct task_struct *task)
-{
-	return (prev && prev->pid_ref == pid_ref &&
-		prev->uclamp_applied) ?
-		prev->orig_reset_on_fork :
-		!!task->sched_reset_on_fork;
-}
+void kfas_managed_capture_orig(struct kfas_managed_tid *m,
+			       const struct kfas_managed_tid *prev,
+			       struct pid *pid_ref,
+			       const struct task_struct *task);
 bool kfas_task_apply_uclamp(struct task_struct *task, u32 umin, u32 umax,
 			    bool reset_on_fork);
+void kfas_task_restore_uclamp(struct task_struct *task,
+			      const struct kfas_managed_tid *m);
 void kfas_managed_restore_entry_locked(struct kfas_managed_tid *m);
 void kfas_managed_reconcile_locked(struct kfas_managed_tid *old_arr,
 				   u32 old_nr,

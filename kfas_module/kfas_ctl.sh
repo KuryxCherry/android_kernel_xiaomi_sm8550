@@ -468,10 +468,10 @@ set)
             if [ -w "$KFAS_DIR/daily_enable" ]; then
                 printf '%s\n' "$val" > "$KFAS_DIR/daily_enable" || exit 1
             fi
-            if [ -f "$TUNING_CONF" ]; then
-                tmp="$TUNING_CONF.tmp"
-                awk '$1 != "daily_enable" { print }' "$TUNING_CONF" > "$tmp" &&
-                    mv -f "$tmp" "$TUNING_CONF"
+            config_begin "$TUNING_CONF"
+            if [ "$CFG_SRC" != /dev/null ]; then
+                awk '$1 != "daily_enable" { print }' "$CFG_SRC" > "$CFG_TMP" || exit 1
+                config_commit "$TUNING_CONF"
             fi
             ;;
         enable|mode|placement_enable|contain_workers|unpause_big|dcvs_enable|vip_comms)

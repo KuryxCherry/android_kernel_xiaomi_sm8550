@@ -369,23 +369,15 @@ static void kfas_daily_pass_locked(void)
 			prev = kfas_managed_find_prev(g_kfas.daily_managed,
 						      g_kfas.nr_daily_managed,
 						      e->tid);
-			m->orig_reset_on_fork =
-				kfas_managed_orig_reset_on_fork(prev, pid_ref,
-								task);
+			kfas_managed_capture_orig(m, prev, pid_ref, task);
 			if ((tgt_cpu >= 0 || ui_mvp) &&
 			    ops && ops->set_task_placement &&
 			    ops->set_task_placement(task, tgt_cpu, ui_mvp,
 						    boost_none, 0) == 0)
 				m->walt_pinned = true;
-			if (ui_umin > 0) {
-				if (kfas_task_apply_uclamp(task, ui_umin, 1024,
-							   true))
-					m->uclamp_applied = true;
-			} else if (prev && prev->pid_ref == pid_ref &&
-				   prev->uclamp_applied) {
-				kfas_task_apply_uclamp(task, 0, 1024,
-						       prev->orig_reset_on_fork);
-			}
+			if (ui_umin > 0 &&
+			    kfas_task_apply_uclamp(task, ui_umin, 1024, true))
+				m->uclamp_applied = true;
 			put_task_struct(task);
 		}
 	}
@@ -418,9 +410,7 @@ static void kfas_daily_pass_locked(void)
 			prev = kfas_managed_find_prev(g_kfas.daily_managed,
 						      g_kfas.nr_daily_managed,
 						      e->tid);
-			m->orig_reset_on_fork =
-				kfas_managed_orig_reset_on_fork(prev, pid_ref,
-								task);
+			kfas_managed_capture_orig(m, prev, pid_ref, task);
 			if (kfas_task_apply_uclamp(task, 0, trash_umax, true))
 				m->uclamp_applied = true;
 			put_task_struct(task);

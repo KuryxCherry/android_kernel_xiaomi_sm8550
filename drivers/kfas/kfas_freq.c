@@ -467,6 +467,7 @@ void kfas_freq_reset_session_locked(void)
 	g_kfas.win5_idx = 0;
 	g_kfas.win5_cnt = 0;
 	g_kfas.rescue_armed_seq = 0;
+	g_kfas.rescue_deadline_ns = 0;
 	g_kfas.rescue_active = false;
 	g_kfas.pre_frame_rescues = 0;
 	g_kfas.mid_frame_rescues = 0;
@@ -912,11 +913,16 @@ static bool kfas_frame_cpu_busy_locked(u64 budget_ns, bool *out_render_heavy)
 void kfas_freq_on_mid_rescue_locked(void)
 {
 	const struct kfas_mode_cfg *cfg = &g_kfas.mode_cfg[g_kfas.mode];
-	u64 budget_ns;
+	u64 budget_ns, deadline_ns, now_ns;
 	bool render_heavy = false;
 
 	if (!g_kfas.freq_inited || !g_kfas.session_active ||
 	    !g_kfas.rendering_active)
+		return;
+
+	deadline_ns = g_kfas.rescue_deadline_ns;
+	now_ns = ktime_get_mono_fast_ns();
+	if (!deadline_ns || now_ns < deadline_ns)
 		return;
 
 	/* Respect soft thermal guardrail with a narrow hysteresis band */
@@ -969,12 +975,14 @@ void kfas_freq_arm_rescue_locked(void)
 	g_kfas.rescue_active = false;
 
 	if (elapsed_ns >= deadline_ns) {
+		g_kfas.rescue_deadline_ns = g_kfas.last_frame_ts_ns + deadline_ns;
 		hrtimer_cancel(&g_kfas.rescue_timer);
 		kfas_freq_on_mid_rescue_locked();
 		return;
 	}
 
 	rem_ns = deadline_ns - elapsed_ns;
+	g_kfas.rescue_deadline_ns = now_ns + rem_ns;
 	hrtimer_start(&g_kfas.rescue_timer, ns_to_ktime(rem_ns),
 		      HRTIMER_MODE_REL);
 }

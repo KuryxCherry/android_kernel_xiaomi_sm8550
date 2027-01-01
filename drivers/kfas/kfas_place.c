@@ -244,6 +244,34 @@ kfas_managed_find_prev(const struct kfas_managed_tid *arr, u32 nr, pid_t tid)
 	return NULL;
 }
 
+void kfas_managed_capture_orig(struct kfas_managed_tid *m,
+			       const struct kfas_managed_tid *prev,
+			       struct pid *pid_ref,
+			       const struct task_struct *task)
+{
+	if (prev && prev->pid_ref == pid_ref && prev->uclamp_applied) {
+		m->orig_reset_on_fork = prev->orig_reset_on_fork;
+		m->orig_uclamp_min = prev->orig_uclamp_min;
+		m->orig_uclamp_max = prev->orig_uclamp_max;
+		m->orig_uclamp_min_defined = prev->orig_uclamp_min_defined;
+		m->orig_uclamp_max_defined = prev->orig_uclamp_max_defined;
+		return;
+	}
+
+	m->orig_reset_on_fork = !!task->sched_reset_on_fork;
+#ifdef CONFIG_UCLAMP_TASK
+	m->orig_uclamp_min = task->uclamp_req[UCLAMP_MIN].value;
+	m->orig_uclamp_max = task->uclamp_req[UCLAMP_MAX].value;
+	m->orig_uclamp_min_defined = task->uclamp_req[UCLAMP_MIN].user_defined;
+	m->orig_uclamp_max_defined = task->uclamp_req[UCLAMP_MAX].user_defined;
+#else
+	m->orig_uclamp_min = 0;
+	m->orig_uclamp_max = 1024;
+	m->orig_uclamp_min_defined = false;
+	m->orig_uclamp_max_defined = false;
+#endif
+}
+
 bool kfas_task_apply_uclamp(struct task_struct *task, u32 umin, u32 umax,
 			    bool reset_on_fork)
 {
@@ -265,6 +293,30 @@ bool kfas_task_apply_uclamp(struct task_struct *task, u32 umin, u32 umax,
 	return sched_setattr_nocheck(task, &attr) == 0;
 }
 
+void kfas_task_restore_uclamp(struct task_struct *task,
+			      const struct kfas_managed_tid *m)
+{
+	struct sched_attr attr;
+
+	/* Strictly leave RT / DL threads untouched */
+	if (task->policy != SCHED_NORMAL && task->policy != SCHED_BATCH)
+		return;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.size = sizeof(attr);
+	attr.sched_policy = (u32)task->policy;
+	attr.sched_nice = task_nice(task);
+	attr.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP |
+			   (m->orig_reset_on_fork ?
+			    SCHED_FLAG_RESET_ON_FORK : 0);
+	attr.sched_util_min = m->orig_uclamp_min_defined ?
+			      m->orig_uclamp_min : (u32)-1;
+	attr.sched_util_max = m->orig_uclamp_max_defined ?
+			      m->orig_uclamp_max : (u32)-1;
+
+	sched_setattr_nocheck(task, &attr);
+}
+
 void kfas_managed_restore_entry_locked(struct kfas_managed_tid *m)
 {
 	const struct kfas_walt_ops *ops = smp_load_acquire(&g_kfas.walt_ops);
@@ -277,8 +329,7 @@ void kfas_managed_restore_entry_locked(struct kfas_managed_tid *m)
 			if (m->walt_pinned && ops && ops->clear_task_placement)
 				ops->clear_task_placement(task);
 			if (m->uclamp_applied)
-				kfas_task_apply_uclamp(task, 0, 1024,
-						       m->orig_reset_on_fork);
+				kfas_task_restore_uclamp(task, m);
 			put_task_struct(task);
 		}
 		put_pid(m->pid_ref);
@@ -288,9 +339,33 @@ void kfas_managed_restore_entry_locked(struct kfas_managed_tid *m)
 	m->walt_pinned = false;
 	m->uclamp_applied = false;
 	m->orig_reset_on_fork = false;
+	m->orig_uclamp_min = 0;
+	m->orig_uclamp_max = 0;
+	m->orig_uclamp_min_defined = false;
+	m->orig_uclamp_max_defined = false;
 	m->assigned_cpu = -1;
 	m->uclamp_min = 0;
 	m->uclamp_max = 1024;
+}
+
+static void kfas_managed_release_kept_locked(struct kfas_managed_tid *old,
+					     const struct kfas_managed_tid *new,
+					     const struct kfas_walt_ops *ops)
+{
+	bool clear_walt = old->walt_pinned && !new->walt_pinned;
+	bool restore_uclamp = old->uclamp_applied && !new->uclamp_applied;
+	struct task_struct *task;
+
+	if ((!clear_walt && !restore_uclamp) || !old->pid_ref)
+		return;
+	task = get_pid_task(old->pid_ref, PIDTYPE_PID);
+	if (!task)
+		return;
+	if (clear_walt && ops && ops->clear_task_placement)
+		ops->clear_task_placement(task);
+	if (restore_uclamp)
+		kfas_task_restore_uclamp(task, old);
+	put_task_struct(task);
 }
 
 void kfas_managed_reconcile_locked(struct kfas_managed_tid *old_arr,
@@ -308,23 +383,9 @@ void kfas_managed_reconcile_locked(struct kfas_managed_tid *old_arr,
 		for (j = 0; j < new_nr; j++) {
 			if (new_arr[j].tid == old->tid &&
 			    new_arr[j].pid_ref == old->pid_ref) {
-				/*
-				 * If a thread moved from Tier 0/1 to Tier 2,
-				 * clear its WALT pipeline/MVP flag explicitly.
-				 */
-				if (old->walt_pinned &&
-				    !new_arr[j].walt_pinned && old->pid_ref) {
-					struct task_struct *task =
-						get_pid_task(old->pid_ref,
-							     PIDTYPE_PID);
-
-					if (task) {
-						if (ops &&
-						    ops->clear_task_placement)
-							ops->clear_task_placement(task);
-						put_task_struct(task);
-					}
-				}
+				kfas_managed_release_kept_locked(old,
+								 &new_arr[j],
+								 ops);
 				if (old->pid_ref) {
 					put_pid(old->pid_ref);
 					old->pid_ref = NULL;
@@ -682,9 +743,7 @@ static void kfas_place_pass_locked(bool urgent)
 			m->pid_ref = pid_ref;
 			prev = kfas_managed_find_prev(g_kfas.managed,
 						      g_kfas.nr_managed, e->tid);
-			m->orig_reset_on_fork =
-				kfas_managed_orig_reset_on_fork(prev, pid_ref,
-								task);
+			kfas_managed_capture_orig(m, prev, pid_ref, task);
 			if (ops && ops->set_task_placement &&
 			    ops->set_task_placement(task, tgt_cpu, true,
 						    boost,
@@ -750,10 +809,7 @@ static void kfas_place_pass_locked(bool urgent)
 				prev = kfas_managed_find_prev(g_kfas.managed,
 							      g_kfas.nr_managed,
 							      e->tid);
-				m->orig_reset_on_fork =
-					kfas_managed_orig_reset_on_fork(prev,
-									pid_ref,
-									task);
+				kfas_managed_capture_orig(m, prev, pid_ref, task);
 				if (kfas_task_apply_uclamp(task, 0,
 							   cfg->worker_uclamp_max,
 							   true))

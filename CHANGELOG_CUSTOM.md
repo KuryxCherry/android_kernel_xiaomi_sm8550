@@ -32,6 +32,21 @@
 
 ### 2027-01-01
 
+- **KFAS 内核：救帧跨帧竞态闭合与受管线程 uclamp 原值恢复**：
+  - **救帧**（`drivers/kfas/{kfas_internal.h,kfas_freq.c,kfas_main.c,kfas_uprobe.c}`）：新增 `rescue_deadline_ns`（会话重置\/idle\/session stop 清零），`kfas_freq_arm_rescue_locked()` 记录本帧 deadline，`kfas_freq_on_mid_rescue_locked()` 仅在到达本帧 deadline 后执行，防止上一帧入队的 `rescue_work` 在新帧重新 arm 后跨帧误触发 mid-rescue；`kfas_idle_work_fn()` 在 `ctrl_mutex`→`dq_lock` 下同步清 `rendering_active`\/`dq_pre_deadline_ns`；`kfas_dq_ret_handler()` 在 `dq_lock` 内复核 session\/target\/render_tid\/rendering_active 后再 `hrtimer_start`，闭合 idle\/stop 后重 arm 竞态。无数值\/阈值变动。
+  - **uclamp 恢复**（`drivers/kfas/{kfas_internal.h,kfas_place.c,kfas_daily.c}`）：受管线程首次纳管前保存原 `uclamp_min`\/`uclamp_max` 与 user_defined 标志，恢复时按原值或传 `-1` 复位（内核 `uclamp_reset` 语义），停止\/空闲不再硬写 `0`\/`1024`；`reconcile` 补齐 `old uclamp_applied && !new uclamp_applied` 的恢复分支；`kfas_daily.c` 切换模式删除重复硬恢复；原 `kfas_internal.h` 的 `static inline` 辅助迁至 `kfas_place.c`（`kfas_managed_capture_orig`\/`kfas_task_restore_uclamp`）。目标 uclamp 公式零改动。
+  - **验证**：仅 `git diff --check` 通过；本轮未执行内核编译、刷机或实机验证，uclamp `-1` 复位语义与 dq_lock 复核方案均属未验证项，需编译及真机复核。
+  - **回退**：`git revert <本提交>`。
+
+- **KFAS Controller 控制脚本加固（`v1.6.4`，未改版本号）**：
+  - **改动文件**：`kfas_module/kfas_ctl.sh`、`kfas_module/kfas_watcher.sh`、`kfas_module/kfas_resolve_probes.sh`（未改 `module.prop` 版本号，未打包）。
+  - **内容**：
+    - `kfas_ctl.sh`：`set daily_enable` 改走 `config_begin`\/`config_commit` 事务，消除固定 `.tmp` 残留与失败漏检。
+    - `kfas_watcher.sh`：`finish_detach()` 写 `daily_pid=0` 失败时记错误日志、保留 `CUR_*` 跟踪态、清 `PEND` 并返回 1；`detach_all`\/`cleanup_attempt`\/`sync_foreground` 传播失败返回值，阻断失败后穿透 `start_attach`\/`attach_daily`。
+    - `kfas_resolve_probes.sh`：ELF 解析加固——符号需已定义（排除 `UND`\/`ABS`\/零值）、`PT_LOAD` 段需可执行，增加 hex\/数值溢出与文件\/段边界校验，失败不写 `probes` 节点。
+  - **验证**：`sh -n`（dash）与 `git diff --check` 通过；未在真机 mksh\/KernelSU 环境运行，未编译、未刷机验证，脚本行为属未验证项。
+  - **回退**：`git revert <本提交>`。
+
 - **KFAS 内核侧重构整理（纯清理，无行为变化）**（`drivers/kfas/{kfas_internal.h,kfas_daily.c,kfas_freq.c,kfas_gpu.c,kfas_place.c,kfas_sysfs.c,kfas_touch.c}`）：`kfas_internal.h` 新增共享辅助 `kfas_cmp_u32_asc`/`kfas_sort_dedup_u32`（统一 `kfas_freq.c` 与 `kfas_sysfs.c` 的 OPP/FPS 排序去重）、`kfas_managed_orig_reset_on_fork`（统一 `kfas_daily.c`/`kfas_place.c` 的 reset_on_fork 保存逻辑）、`kfas_gpu.c` 抽出 `kfas_gpu_busy_pct`、`kfas_freq.c` 抽出 `spike_limit_ns`、`kfas_place.c` 抽出 `kfas_place_reset_state_locked`、`kfas_sysfs.c` 抽出 `kfas_store_bool`/`kfas_copy_trim`、`kfas_touch.c` 抽出 `kfas_touch_schedule_release_locked`；`daily_sched_hold_ms_store` 的 200–5000 范围校验交由 `kfas_touch_set_hold_ms` 内部钳制。无功能改动。回退：`git revert <本提交>`。
 
 ### 2026-12-31
