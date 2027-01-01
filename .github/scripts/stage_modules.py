@@ -7,48 +7,13 @@ plus per-device BoardConfig.mk extras is present.
 """
 
 import argparse
+import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 from typing import Optional
-
-# Aligned with LineageOS 24.0 android_device_xiaomi_<device>/BoardConfig.mk
-# (common modules including cs35l41_dlkm.ko come from sm8550-common/modules.load.*)
-DEVICE_DLKM_EXTRAS = {
-    "socrates": [
-        "wl2866d.ko",
-        "xiaomi_touch.ko",
-        "goodix_core.ko",
-        "goodix_fod.ko",
-    ],
-    "vermeer": [
-        "aw882xx_dlkm.ko",
-        "wl2866d.ko",
-        "wl2868c.ko",
-        "xiaomi_touch.ko",
-        "goodix_core.ko",
-        "goodix_fod.ko",
-    ],
-    "fuxi": [
-        "xiaomi_touch.ko",
-        "fts_touch_spi.ko",
-        "goodix_fod.ko",
-    ],
-    "nuwa": [
-        "wl2866d.ko",
-        "xiaomi_touch.ko",
-        "fts_touch_spi.ko",
-        "goodix_fod.ko",
-    ],
-}
-
-DEVICE_RECOVERY_EXTRAS = {
-    "socrates": ["goodix_core.ko"],
-    "vermeer": ["goodix_core.ko"],
-    "fuxi": ["fts_touch_spi.ko"],
-    "nuwa": ["fts_touch_spi.ko"],
-}
 
 
 def dedup_preserve_order(items: list[str]) -> list[str]:
@@ -148,7 +113,10 @@ def stage_partition(
     os.makedirs(part_kdir, exist_ok=True)
 
     for mod in mods:
-        shutil.copy2(all_kos[mod], os.path.join(part_kdir, mod))
+        dest = os.path.join(part_kdir, mod)
+        shutil.copy2(all_kos[mod], dest)
+        if not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+            raise RuntimeError(f"Staged module missing or empty: {dest}")
     with open(os.path.join(part_kdir, "modules.order"), "w", encoding="utf-8") as fh:
         for mod in mods:
             fh.write(f"{mod}\n")
@@ -199,6 +167,8 @@ def main() -> int:
     parser.add_argument("--out-parts", required=True)
     parser.add_argument("--kver", required=True)
     parser.add_argument("--device", required=True)
+    parser.add_argument("--board-lists", required=True,
+                        help="JSON resolved from common + device BoardConfig")
     parser.add_argument("--report", required=True)
     args = parser.parse_args()
 
@@ -210,12 +180,18 @@ def main() -> int:
     recovery_load = read_module_list(os.path.join(args.common_dir, "modules.load.recovery"))
     vendor_dlkm_load = read_module_list(os.path.join(args.common_dir, "modules.load.vendor_dlkm"))
 
-    for mod in DEVICE_DLKM_EXTRAS.get(args.device, []):
-        if mod not in vendor_dlkm_load:
-            vendor_dlkm_load.append(mod)
-    for mod in DEVICE_RECOVERY_EXTRAS.get(args.device, []):
-        if mod not in recovery_load:
-            recovery_load.append(mod)
+    # Lists in BoardConfig are authoritative for conditional driver choices
+    # and per-device additions. Keep no parallel hand-maintained device table.
+    with open(args.board_lists, encoding="utf-8") as fh:
+        resolved = json.load(fh)
+    for partition_name, target in (("vendor_dlkm", vendor_dlkm_load),
+                                   ("first_stage", first_stage_load),
+                                   ("recovery", recovery_load)):
+        for mod in resolved[partition_name]:
+            if not mod.endswith(".ko"):
+                raise ValueError(f"Invalid {partition_name} BoardConfig item: {mod}")
+            if mod not in target:
+                target.append(mod)
 
     vb_union_seed = dedup_preserve_order(first_stage_load + recovery_load)
 
@@ -230,32 +206,33 @@ def main() -> int:
     stage_partition(
         "vendor_boot",
         vb_mods,
-        first_stage_load,
+        fs_mods,
         "/lib/modules/",
         all_kos,
         kdir,
         args.out_parts,
         args.kver,
-        extra_load_files={"modules.load.recovery": recovery_load},
+        extra_load_files={"modules.load.recovery": rec_mods},
     )
-    stage_partition("first_stage", fs_mods, first_stage_load, "/lib/modules/", all_kos, kdir, args.out_parts, args.kver)
+    stage_partition("first_stage", fs_mods, fs_mods, "/lib/modules/", all_kos, kdir, args.out_parts, args.kver)
     stage_partition(
         "recovery",
         rec_mods,
-        recovery_load,
+        rec_mods,
         "/lib/modules/",
         all_kos,
         kdir,
         args.out_parts,
         args.kver,
-        extra_load_files={"modules.load.recovery": recovery_load},
+        extra_load_files={"modules.load.recovery": rec_mods},
     )
-    stage_partition("vendor_dlkm", dlkm_mods, vendor_dlkm_load, "/vendor_dlkm/lib/modules/", all_kos, kdir, args.out_parts, args.kver)
+    stage_partition("vendor_dlkm", dlkm_mods, dlkm_mods, "/vendor_dlkm/lib/modules/", all_kos, kdir, args.out_parts, args.kver)
 
     report = [
         f"Kernel Release: {args.kver}",
         f"Device: {args.device}",
         f"Total compiled .ko files: {len(all_kos)}",
+        f"BoardConfig vendor_dlkm load entries: {len(vendor_dlkm_load)}",
         f"vendor_boot unified: {len(vb_mods)} modules (load={len(first_stage_load)}, recovery={len(recovery_load)}, missing={len(vb_missing)})",
         f"vendor_boot first_stage: {len(fs_mods)} modules (missing: {len(fs_missing)})",
         f"vendor_boot recovery: {len(rec_mods)} modules (missing: {len(rec_missing)})",
@@ -269,6 +246,18 @@ def main() -> int:
         report.append("Missing vendor_boot: " + ", ".join(vb_missing))
     if dlkm_missing:
         report.append("Missing vendor_dlkm: " + ", ".join(dlkm_missing))
+
+    manifest = Path(args.out_parts) / "_module_manifest.json"
+    manifest.write_text(json.dumps({
+        "device": args.device,
+        "vendor_dlkm_load": vendor_dlkm_load,
+        "vendor_dlkm_ko": dlkm_mods,
+        "first_stage_load": first_stage_load,
+        "first_stage_ko": fs_mods,
+        "recovery_load": recovery_load,
+        "recovery_ko": rec_mods,
+        "vendor_boot_ko": vb_mods,
+    }, indent=2) + "\n", encoding="utf-8")
 
     text = "\n".join(report) + "\n"
     print(text, end="")

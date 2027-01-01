@@ -127,7 +127,7 @@ jobs:
 
       - name: 校验 CI 打包脚本语法
         run: |
-          python3 -m py_compile kernel/xiaomi/sm8550/.github/scripts/stage_modules.py
+          python3 -m py_compile kernel/xiaomi/sm8550/.github/scripts/stage_modules.py kernel/xiaomi/sm8550/.github/scripts/board_module_lists.py
           bash -n kernel/xiaomi/sm8550/.github/scripts/pack_anykernel.sh
 
       - name: 拉取外置驱动源码（kernel/xiaomi/sm8550-modules）
@@ -138,9 +138,14 @@ jobs:
           path: kernel/xiaomi/sm8550-modules
           fetch-depth: 1
 
-      - name: 拉取设备模块加载清单（device/xiaomi/sm8550-common）
+      - name: 拉取设备模块加载清单（common + 当前机型 BoardConfig）
         run: |
           git clone --depth=1 -b lineage-24.0 "${{ env.DEVICE_COMMON_REPO }}" device/xiaomi/sm8550-common
+          git clone --depth=1 -b lineage-24.0 "https://github.com/LineageOS/android_device_xiaomi_${{ inputs.device || 'socrates' }}.git" "device/xiaomi/${{ inputs.device || 'socrates' }}"
+          test -f "device/xiaomi/${{ inputs.device || 'socrates' }}/BoardConfig.mk"
+          python3 kernel/xiaomi/sm8550/.github/scripts/board_module_lists.py --common device/xiaomi/sm8550-common/BoardConfigCommon.mk --device "device/xiaomi/${{ inputs.device || 'socrates' }}/BoardConfig.mk" --out-json out/board_modules.json
+          jq -r '.ext_modules[]' out/board_modules.json > out/ext_modules.txt
+          test -s out/ext_modules.txt
 
       - name: 解析构建参数
         id: meta
@@ -294,32 +299,8 @@ jobs:
           export KBUILD_BUILD_HOST="sm8550-ci"
           export TARGET_BOARD_PLATFORM="kalama"
 
-          EXT_MODULES=(
-            "qcom/opensource/mmrm-driver"
-            "qcom/opensource/mm-drivers/hw_fence"
-            "qcom/opensource/mm-drivers/msm_ext_display"
-            "qcom/opensource/mm-drivers/sync_fence"
-            "qcom/opensource/audio-kernel"
-            "qcom/opensource/camera-kernel"
-            "qcom/opensource/dataipa/drivers/platform/msm"
-            "qcom/opensource/datarmnet/core"
-            "qcom/opensource/datarmnet-ext/aps"
-            "qcom/opensource/datarmnet-ext/offload"
-            "qcom/opensource/datarmnet-ext/shs"
-            "qcom/opensource/datarmnet-ext/perf"
-            "qcom/opensource/datarmnet-ext/perf_tether"
-            "qcom/opensource/datarmnet-ext/sch"
-            "qcom/opensource/datarmnet-ext/wlan"
-            "qcom/opensource/securemsm-kernel"
-            "qcom/opensource/display-drivers/msm"
-            "qcom/opensource/eva-kernel"
-            "qcom/opensource/video-driver"
-            "qcom/opensource/graphics-kernel"
-            "qcom/opensource/wlan/platform"
-            "qcom/opensource/wlan/qcacld-3.0/.kiwi_v2"
-            "qcom/opensource/bt-kernel"
-            "nxp/opensource/driver"
-          )
+          mapfile -t EXT_MODULES < "${WS}/out/ext_modules.txt"
+          [ "${#EXT_MODULES[@]}" -gt 0 ] || { echo "ERROR: no external module targets"; exit 1; }
 
           COMMON_ARGS=(
             KERNEL_SRC="${KERNEL_SRC}"
@@ -376,7 +357,10 @@ jobs:
             --out-parts "${PARTITIONS_DIR}" \
             --kver "${KERNEL_VER}" \
             --device "${DEVICE}" \
+            --board-lists "${WS}/out/board_modules.json" \
             --report "${DIST_DIR}/module_report.txt"
+          cp "${WS}/out/board_modules.json" "${DIST_DIR}/board_modules.json"
+          cp "${PARTITIONS_DIR}/_module_manifest.json" "${DIST_DIR}/module_manifest.json"
 
           WS="${WS}" \
           KERNEL_OUT="${KERNEL_OUT}" \

@@ -30,6 +30,10 @@
 
 ## 二、详细变更日志（按时间倒序）
 
+### 2027-01-01（NFC 修复追加）
+
+- **修复 NFC 漏打包与全机型驱动分拣缺陷**（`.github/workflows/build_full_kernel.yml`、`.github/scripts/{board_module_lists.py,stage_modules.py}`）：LineageOS `00c264ae99` 把 `nxp-nci.ko` 从公共列表挪入 `BoardConfigCommon.mk` 非-ST NFC 分支后，CI 仍只扫公共列表，导致模块编译但未装入 socrates 的 `vendor_dlkm`。现在拉取并结合 `BoardConfigCommon.mk` + 当前机型 `BoardConfig.mk`，统一计算外置驱动编译目标、vendor_dlkm/常驻/recovery 模块与加载文件，覆盖 ST/NXP NFC 分支，移除固定 extras 表；缺失模块、未知条件/表达式或落盘异常直接报错，另输出清单供审核。五款上游 BoardConfig 和缺模块/未知条件回归通过，云端构建待验证。回退：`git revert <本提交>`。
+
 ### 2027-01-01
 
 - **KFAS 内核：救帧跨帧竞态闭合与受管线程 uclamp 原值恢复**：
