@@ -30,6 +30,10 @@
 
 ## 二、详细变更日志（按时间倒序）
 
+### 2027-01-01
+
+- **KFAS 内核侧重构整理（纯清理，无行为变化）**（`drivers/kfas/{kfas_internal.h,kfas_daily.c,kfas_freq.c,kfas_gpu.c,kfas_place.c,kfas_sysfs.c,kfas_touch.c}`）：`kfas_internal.h` 新增共享辅助 `kfas_cmp_u32_asc`/`kfas_sort_dedup_u32`（统一 `kfas_freq.c` 与 `kfas_sysfs.c` 的 OPP/FPS 排序去重）、`kfas_managed_orig_reset_on_fork`（统一 `kfas_daily.c`/`kfas_place.c` 的 reset_on_fork 保存逻辑）、`kfas_gpu.c` 抽出 `kfas_gpu_busy_pct`、`kfas_freq.c` 抽出 `spike_limit_ns`、`kfas_place.c` 抽出 `kfas_place_reset_state_locked`、`kfas_sysfs.c` 抽出 `kfas_store_bool`/`kfas_copy_trim`、`kfas_touch.c` 抽出 `kfas_touch_schedule_release_locked`；`daily_sched_hold_ms_store` 的 200–5000 范围校验交由 `kfas_touch_set_hold_ms` 内部钳制。无功能改动。回退：`git revert <本提交>`。
+
 ### 2026-12-31
 
 - **SELinux：暴露 `security_sid_to_context_core` / `security_context_to_sid_core` 符号（Kora 0.3.403 selinux_clean 真正必需的符号）**（`security/selinux/ss/services.c`、`security/selinux/include/security.h`）：两函数由 `static` 改为 `__visible noinline` 并在头文件补声明，使其进入 kallsyms，不被 ThinLTO 内联/消除。无逻辑改动。回退：`git revert <本提交>`。

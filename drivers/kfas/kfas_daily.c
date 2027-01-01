@@ -370,10 +370,8 @@ static void kfas_daily_pass_locked(void)
 						      g_kfas.nr_daily_managed,
 						      e->tid);
 			m->orig_reset_on_fork =
-				(prev && prev->pid_ref == pid_ref &&
-				 prev->uclamp_applied) ?
-				prev->orig_reset_on_fork :
-				!!task->sched_reset_on_fork;
+				kfas_managed_orig_reset_on_fork(prev, pid_ref,
+								task);
 			if ((tgt_cpu >= 0 || ui_mvp) &&
 			    ops && ops->set_task_placement &&
 			    ops->set_task_placement(task, tgt_cpu, ui_mvp,
@@ -421,10 +419,8 @@ static void kfas_daily_pass_locked(void)
 						      g_kfas.nr_daily_managed,
 						      e->tid);
 			m->orig_reset_on_fork =
-				(prev && prev->pid_ref == pid_ref &&
-				 prev->uclamp_applied) ?
-				prev->orig_reset_on_fork :
-				!!task->sched_reset_on_fork;
+				kfas_managed_orig_reset_on_fork(prev, pid_ref,
+								task);
 			if (kfas_task_apply_uclamp(task, 0, trash_umax, true))
 				m->uclamp_applied = true;
 			put_task_struct(task);

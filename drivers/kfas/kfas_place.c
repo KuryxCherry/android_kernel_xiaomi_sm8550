@@ -683,10 +683,8 @@ static void kfas_place_pass_locked(bool urgent)
 			prev = kfas_managed_find_prev(g_kfas.managed,
 						      g_kfas.nr_managed, e->tid);
 			m->orig_reset_on_fork =
-				(prev && prev->pid_ref == pid_ref &&
-				 prev->uclamp_applied) ?
-				prev->orig_reset_on_fork :
-				!!task->sched_reset_on_fork;
+				kfas_managed_orig_reset_on_fork(prev, pid_ref,
+								task);
 			if (ops && ops->set_task_placement &&
 			    ops->set_task_placement(task, tgt_cpu, true,
 						    boost,
@@ -753,10 +751,9 @@ static void kfas_place_pass_locked(bool urgent)
 							      g_kfas.nr_managed,
 							      e->tid);
 				m->orig_reset_on_fork =
-					(prev && prev->pid_ref == pid_ref &&
-					 prev->uclamp_applied) ?
-					prev->orig_reset_on_fork :
-					!!task->sched_reset_on_fork;
+					kfas_managed_orig_reset_on_fork(prev,
+									pid_ref,
+									task);
 				if (kfas_task_apply_uclamp(task, 0,
 							   cfg->worker_uclamp_max,
 							   true))
@@ -792,14 +789,25 @@ void kfas_place_boost_urgent_locked(void)
 	kfas_place_pass_locked(true);
 }
 
+static void kfas_place_reset_state_locked(bool reset_prev_exec,
+					  bool restore_managed)
+{
+	if (reset_prev_exec)
+		g_nr_prev_exec = 0;
+	g_last_place_ns = 0;
+	g_kfas.max_crit_busy_pct = 0;
+	g_kfas.prime_in_use = false;
+	if (restore_managed) {
+		kfas_restore_all_managed_locked();
+		kfas_set_core_ctl_boost_locked(false);
+	}
+}
+
 void kfas_place_session_start_locked(void)
 {
 	unsigned long flags;
 
-	g_nr_prev_exec = 0;
-	g_last_place_ns = 0;
-	g_kfas.max_crit_busy_pct = 0;
-	g_kfas.prime_in_use = false;
+	kfas_place_reset_state_locked(true, false);
 	raw_spin_lock_irqsave(&g_kfas.wake_lock, flags);
 	memset(g_kfas.wake_slots, 0, sizeof(g_kfas.wake_slots));
 	raw_spin_unlock_irqrestore(&g_kfas.wake_lock, flags);
@@ -812,11 +820,7 @@ void kfas_place_session_start_locked(void)
 
 void kfas_place_idle_relax_locked(void)
 {
-	g_last_place_ns = 0;
-	g_kfas.max_crit_busy_pct = 0;
-	g_kfas.prime_in_use = false;
-	kfas_restore_all_managed_locked();
-	kfas_set_core_ctl_boost_locked(false);
+	kfas_place_reset_state_locked(false, true);
 }
 
 void kfas_place_session_stop_locked(void)
@@ -825,12 +829,7 @@ void kfas_place_session_stop_locked(void)
 		unregister_trace_sched_waking(kfas_tp_sched_waking, NULL);
 		g_kfas.waking_tp_active = false;
 	}
-	g_nr_prev_exec = 0;
-	g_last_place_ns = 0;
-	g_kfas.max_crit_busy_pct = 0;
-	g_kfas.prime_in_use = false;
-	kfas_restore_all_managed_locked();
-	kfas_set_core_ctl_boost_locked(false);
+	kfas_place_reset_state_locked(true, true);
 }
 
 void kfas_place_init(void)

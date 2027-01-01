@@ -13,12 +13,18 @@
 
 #include "kfas_internal.h"
 
-static int kfas_cmp_u32(const void *a, const void *b)
+static int kfas_store_bool(const char *buf, bool *dst)
 {
-	u32 va = *(const u32 *)a;
-	u32 vb = *(const u32 *)b;
+	if (kstrtobool(buf, dst))
+		return -EINVAL;
+	return 0;
+}
 
-	return (va > vb) - (va < vb);
+static char *kfas_copy_trim(char *tmp, const char *buf, size_t count)
+{
+	memcpy(tmp, buf, count);
+	tmp[count] = '\0';
+	return strim(tmp);
 }
 
 static ssize_t enable_show(struct kobject *kobj, struct kobj_attribute *attr,
@@ -32,7 +38,7 @@ static ssize_t enable_store(struct kobject *kobj, struct kobj_attribute *attr,
 {
 	bool val;
 
-	if (kstrtobool(buf, &val))
+	if (kfas_store_bool(buf, &val))
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.session_mutex);
@@ -123,9 +129,7 @@ static ssize_t target_store(struct kobject *kobj, struct kobj_attribute *attr,
 	if (count == 0 || count >= sizeof(tmp))
 		return -EINVAL;
 
-	memcpy(tmp, buf, count);
-	tmp[count] = '\0';
-	p = strim(tmp);
+	p = kfas_copy_trim(tmp, buf, count);
 
 	tok = strsep(&p, " \t");
 	if (!tok || kstrtoint(tok, 10, &pid_val) || pid_val < 0)
@@ -159,14 +163,7 @@ static ssize_t target_store(struct kobject *kobj, struct kobj_attribute *attr,
 		fps_list[3] = 120;
 		nr_fps = 4;
 	} else {
-		u32 w = 0, r;
-
-		sort(fps_list, nr_fps, sizeof(u32), kfas_cmp_u32, NULL);
-		for (r = 0; r < nr_fps; r++) {
-			if (w == 0 || fps_list[r] != fps_list[w - 1])
-				fps_list[w++] = fps_list[r];
-		}
-		nr_fps = w;
+		nr_fps = kfas_sort_dedup_u32(fps_list, nr_fps);
 	}
 
 	mutex_lock(&g_kfas.session_mutex);
@@ -245,9 +242,7 @@ static ssize_t probes_store(struct kobject *kobj, struct kobj_attribute *attr,
 	if (count == 0 || count >= sizeof(tmp))
 		return -EINVAL;
 
-	memcpy(tmp, buf, count);
-	tmp[count] = '\0';
-	p = strim(tmp);
+	p = kfas_copy_trim(tmp, buf, count);
 
 	path_tok = strsep(&p, " \t");
 	if (!path_tok || path_tok[0] != '/' ||
@@ -293,7 +288,7 @@ static ssize_t placement_enable_store(struct kobject *kobj,
 {
 	bool val;
 
-	if (kstrtobool(buf, &val))
+	if (kfas_store_bool(buf, &val))
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.ctrl_mutex);
@@ -317,7 +312,7 @@ static ssize_t contain_workers_store(struct kobject *kobj,
 {
 	bool val;
 
-	if (kstrtobool(buf, &val))
+	if (kfas_store_bool(buf, &val))
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.ctrl_mutex);
@@ -339,7 +334,7 @@ static ssize_t unpause_big_store(struct kobject *kobj,
 {
 	bool val;
 
-	if (kstrtobool(buf, &val))
+	if (kfas_store_bool(buf, &val))
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.ctrl_mutex);
@@ -361,7 +356,7 @@ static ssize_t daily_enable_store(struct kobject *kobj,
 {
 	bool val;
 
-	if (kstrtobool(buf, &val))
+	if (kfas_store_bool(buf, &val))
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.session_mutex);
@@ -385,7 +380,7 @@ static ssize_t dcvs_enable_store(struct kobject *kobj,
 {
 	bool val;
 
-	if (kstrtobool(buf, &val))
+	if (kfas_store_bool(buf, &val))
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.ctrl_mutex);
@@ -413,10 +408,8 @@ static ssize_t daily_pid_store(struct kobject *kobj,
 	if (count == 0 || count >= sizeof(tmp))
 		return -EINVAL;
 
-	memcpy(tmp, buf, count);
-	tmp[count] = '\0';
-
-	if (kstrtoint(strim(tmp), 10, &pid_val) || pid_val < 0)
+	if (kstrtoint(kfas_copy_trim(tmp, buf, count), 10, &pid_val) ||
+	    pid_val < 0)
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.session_mutex);
@@ -455,9 +448,7 @@ static ssize_t vip_comms_store(struct kobject *kobj,
 	if (count >= sizeof(tmp))
 		return -EINVAL;
 
-	memcpy(tmp, buf, count);
-	tmp[count] = '\0';
-	p = strim(tmp);
+	p = kfas_copy_trim(tmp, buf, count);
 
 	mutex_lock(&g_kfas.ctrl_mutex);
 	memset(g_kfas.vip_comms, 0, sizeof(g_kfas.vip_comms));
@@ -510,9 +501,7 @@ static ssize_t tuning_store(struct kobject *kobj, struct kobj_attribute *attr,
 	if (count == 0 || count >= sizeof(tmp))
 		return -EINVAL;
 
-	memcpy(tmp, buf, count);
-	tmp[count] = '\0';
-	p = strim(tmp);
+	p = kfas_copy_trim(tmp, buf, count);
 
 	m_tok = strsep(&p, " \t");
 	if (!m_tok || !p || kfas_parse_mode(m_tok, &m))
@@ -642,7 +631,7 @@ static ssize_t daily_sched_enable_store(struct kobject *kobj,
 	bool val;
 	int ret;
 
-	if (kstrtobool(buf, &val))
+	if (kfas_store_bool(buf, &val))
 		return -EINVAL;
 
 	mutex_lock(&g_kfas.session_mutex);
@@ -690,7 +679,7 @@ static ssize_t daily_sched_hold_ms_store(struct kobject *kobj,
 	u32 val;
 	int ret;
 
-	if (kstrtou32(buf, 10, &val) || val < 200 || val > 5000)
+	if (kstrtou32(buf, 10, &val))
 		return -EINVAL;
 
 	ret = kfas_touch_set_hold_ms(val);

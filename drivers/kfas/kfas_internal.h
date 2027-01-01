@@ -19,6 +19,7 @@
 #include <linux/pid.h>
 #include <linux/pm_qos.h>
 #include <linux/sched.h>
+#include <linux/sort.h>
 #include <linux/spinlock.h>
 #include <linux/thermal.h>
 #include <linux/types.h>
@@ -365,6 +366,31 @@ struct kfas_state {
 
 extern struct kfas_state g_kfas;
 
+/* Shared helpers */
+static inline int kfas_cmp_u32_asc(const void *a, const void *b)
+{
+	u32 va = *(const u32 *)a;
+	u32 vb = *(const u32 *)b;
+
+	if (va < vb)
+		return -1;
+	if (va > vb)
+		return 1;
+	return 0;
+}
+
+static inline u32 kfas_sort_dedup_u32(u32 *arr, u32 n)
+{
+	u32 w = 0, r;
+
+	sort(arr, n, sizeof(u32), kfas_cmp_u32_asc, NULL);
+	for (r = 0; r < n; r++) {
+		if (w == 0 || arr[r] != arr[w - 1])
+			arr[w++] = arr[r];
+	}
+	return w;
+}
+
 /* kfas_main.c */
 int kfas_session_start_locked(pid_t pid, const u32 *fps_list, u32 nr_fps);
 void kfas_session_stop_locked(void);
@@ -401,6 +427,16 @@ struct task_struct *kfas_task_get_and_pid(pid_t tid, pid_t expected_tgid,
 					  struct pid **out_pid);
 const struct kfas_managed_tid *
 kfas_managed_find_prev(const struct kfas_managed_tid *arr, u32 nr, pid_t tid);
+static inline bool
+kfas_managed_orig_reset_on_fork(const struct kfas_managed_tid *prev,
+				struct pid *pid_ref,
+				const struct task_struct *task)
+{
+	return (prev && prev->pid_ref == pid_ref &&
+		prev->uclamp_applied) ?
+		prev->orig_reset_on_fork :
+		!!task->sched_reset_on_fork;
+}
 bool kfas_task_apply_uclamp(struct task_struct *task, u32 umin, u32 umax,
 			    bool reset_on_fork);
 void kfas_managed_restore_entry_locked(struct kfas_managed_tid *m);

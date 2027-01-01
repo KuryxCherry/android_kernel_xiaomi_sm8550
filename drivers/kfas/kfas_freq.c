@@ -27,18 +27,6 @@
 
 #include "kfas_internal.h"
 
-static int cmp_u32_asc(const void *a, const void *b)
-{
-	u32 va = *(const u32 *)a;
-	u32 vb = *(const u32 *)b;
-
-	if (va < vb)
-		return -1;
-	if (va > vb)
-		return 1;
-	return 0;
-}
-
 static int cmp_u64_asc(const void *a, const void *b)
 {
 	u64 va = *(const u64 *)a;
@@ -248,14 +236,7 @@ int kfas_freq_ensure_init_locked(void)
 			cl->opps[1] = policy->cpuinfo.max_freq;
 			nr = 2;
 		} else {
-			u32 w = 0, r;
-
-			sort(cl->opps, nr, sizeof(u32), cmp_u32_asc, NULL);
-			for (r = 0; r < nr; r++) {
-				if (w == 0 || cl->opps[r] != cl->opps[w - 1])
-					cl->opps[w++] = cl->opps[r];
-			}
-			nr = w;
+			nr = kfas_sort_dedup_u32(cl->opps, nr);
 		}
 		cl->nr_opps = nr;
 		kfas_cluster_init_em(cl);
@@ -1171,6 +1152,7 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 		u32 delta = 0;
 
 		if (frame_missed) {
+			u64 spike_limit_ns = div_u64(budget_ns * 215U, 100U);
 			u64 cur_over_ns = s->frame_ns > budget_ns ?
 					  (s->frame_ns - budget_ns) : 0;
 			u64 avg_over_ns = (win5_missed &&
@@ -1219,13 +1201,13 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 				 g_kfas.jank_streak == 0 &&
 				 prev_misses == 0 &&
 				 cpu_not_saturated &&
-				 s->frame_ns <= div_u64(budget_ns * 215U, 100U));
+				 s->frame_ns <= spike_limit_ns);
 			isolated_tick =
 				(!win5_missed &&
 				 g_kfas.jank_streak == 0 &&
 				 prev_misses == 0 &&
 				 prev_ema_frame_us <= ema_jank_us &&
-				 s->frame_ns <= div_u64(budget_ns * 215U, 100U));
+				 s->frame_ns <= spike_limit_ns);
 
 			g_kfas.jank_streak = min_t(u32, 10,
 						   g_kfas.jank_streak + 1);
@@ -1246,7 +1228,7 @@ void kfas_freq_on_frame_locked(const struct kfas_frame_sample *s)
 							     g_kfas.down_cooldown,
 							     2U);
 				delta = 0;
-			} else if (s->frame_ns > div_u64(budget_ns * 215U, 100U) ||
+			} else if (s->frame_ns > spike_limit_ns ||
 				   g_kfas.jank_streak >= 3 ||
 				   (!isolated_tick && !cpu_not_saturated &&
 				    s->frame_ns > div_u64(budget_ns * 125U, 100U))) {

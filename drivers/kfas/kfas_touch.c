@@ -283,11 +283,22 @@ static void kfas_touch_release_all_locked(bool restore_stock_gov)
 		g_kfas.touch_game_gov_active = false;
 }
 
+static void kfas_touch_schedule_release_locked(bool finger_down)
+{
+	u32 hold_ms = clamp_t(u32, READ_ONCE(g_kfas.daily_sched_hold_ms),
+			      200U, 5000U);
+	u32 delay_ms = finger_down ? max_t(u32, hold_ms * 2U,
+					   KFAS_TOUCH_WATCHDOG_MS) : hold_ms;
+
+	if (g_kfas.wq)
+		mod_delayed_work(g_kfas.wq, &g_kfas.touch_release_work,
+				 msecs_to_jiffies(delay_ms));
+}
+
 static void kfas_touch_work_fn(struct work_struct *work)
 {
 	unsigned long flags;
 	bool finger_down;
-	u32 hold_ms, delay_ms;
 
 	mutex_lock(&g_kfas.touch_mutex);
 	if (!READ_ONCE(g_kfas.daily_sched_enable) ||
@@ -304,13 +315,7 @@ static void kfas_touch_work_fn(struct work_struct *work)
 	if (!g_kfas.touch_active)
 		kfas_touch_apply_active_locked();
 
-	hold_ms = clamp_t(u32, READ_ONCE(g_kfas.daily_sched_hold_ms),
-			  200U, 5000U);
-	delay_ms = finger_down ? max_t(u32, hold_ms * 2U,
-				       KFAS_TOUCH_WATCHDOG_MS) : hold_ms;
-	if (g_kfas.wq)
-		mod_delayed_work(g_kfas.wq, &g_kfas.touch_release_work,
-				 msecs_to_jiffies(delay_ms));
+	kfas_touch_schedule_release_locked(finger_down);
 	mutex_unlock(&g_kfas.touch_mutex);
 }
 
@@ -320,7 +325,6 @@ static void kfas_touch_release_work_fn(struct work_struct *work)
 	bool finger_down;
 	u64 last_ns, now_ns;
 	u32 event_seq;
-	u32 hold_ms;
 
 	mutex_lock(&g_kfas.touch_mutex);
 	if (!READ_ONCE(g_kfas.daily_sched_enable) ||
@@ -339,14 +343,7 @@ static void kfas_touch_release_work_fn(struct work_struct *work)
 	now_ns = ktime_get_mono_fast_ns();
 	if (finger_down && now_ns >= last_ns &&
 	    (now_ns - last_ns) < KFAS_TOUCH_STALE_EVENT_NS) {
-		hold_ms = clamp_t(u32, READ_ONCE(g_kfas.daily_sched_hold_ms),
-				  200U, 5000U);
-		if (g_kfas.wq)
-			mod_delayed_work(g_kfas.wq,
-					 &g_kfas.touch_release_work,
-					 msecs_to_jiffies(max_t(u32,
-								hold_ms * 2U,
-								KFAS_TOUCH_WATCHDOG_MS)));
+		kfas_touch_schedule_release_locked(true);
 		mutex_unlock(&g_kfas.touch_mutex);
 		return;
 	}
@@ -369,15 +366,7 @@ static void kfas_touch_release_work_fn(struct work_struct *work)
 		raw_spin_unlock_irqrestore(&g_kfas.touch_lock, flags);
 
 		if (new_event) {
-			hold_ms = clamp_t(u32,
-					  READ_ONCE(g_kfas.daily_sched_hold_ms),
-					  200U, 5000U);
-			if (g_kfas.wq)
-				mod_delayed_work(g_kfas.wq,
-						 &g_kfas.touch_release_work,
-						 msecs_to_jiffies(max_t(u32,
-									hold_ms * 2U,
-									KFAS_TOUCH_WATCHDOG_MS)));
+			kfas_touch_schedule_release_locked(true);
 			mutex_unlock(&g_kfas.touch_mutex);
 			return;
 		}

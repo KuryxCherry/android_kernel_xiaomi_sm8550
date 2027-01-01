@@ -16,6 +16,13 @@
 
 static struct devfreq *g_gpu_df;
 
+static inline u32 kfas_gpu_busy_pct(unsigned long busy, unsigned long total)
+{
+	u64 pct = div64_u64((u64)busy * 100ULL, (u64)total);
+
+	return pct > 100ULL ? 100U : (u32)pct;
+}
+
 static inline bool kfas_is_gpu_devfreq(struct devfreq *df)
 {
 	const char *name;
@@ -43,11 +50,8 @@ static void kfas_record_gpu_locked_update(struct devfreq *df,
 	unsigned long flags;
 	u32 busy_pct = 0;
 
-	if (total > 0) {
-		u64 pct = div64_u64((u64)busy * 100ULL, (u64)total);
-
-		busy_pct = pct > 100ULL ? 100U : (u32)pct;
-	}
+	if (total > 0)
+		busy_pct = kfas_gpu_busy_pct(busy, total);
 
 	raw_spin_lock_irqsave(&g_kfas.gpu_lock, flags);
 	if (!g_gpu_df) {
@@ -155,11 +159,8 @@ void kfas_gpu_get_snapshot(struct kfas_gpu_snap *out)
 	raw_spin_unlock_irqrestore(&g_kfas.gpu_lock, flags);
 
 	if (sampled_live) {
-		if (total > 0) {
-			u64 pct = div64_u64((u64)busy * 100ULL, (u64)total);
-
-			out->busy_pct = pct > 100ULL ? 100U : (u32)pct;
-		}
+		if (total > 0)
+			out->busy_pct = kfas_gpu_busy_pct(busy, total);
 		if (freq_hz > 0)
 			out->freq_mhz = (u32)(freq_hz / 1000000UL);
 		if (max_hz > 0)
