@@ -10,7 +10,10 @@ MODDIR="${0%/*}"
 PH_LIVE="/dev/.kfas_ph_tmp"
 PH_TARGET="/vendor/etc/powerhint.json"
 DAILY_MODE_FLAG="/dev/.kfas_daily_mode"
-LOCKDIR="/dev/.kfas_daily.lock"
+LOCK_FILE="/dev/.kfas_daily.flock"
+LOCK_HELD=0
+USER_DIR="/sdcard/Android/kfas"
+SF_CPUSET_STATE="$USER_DIR/sf_cpuset_orig"
 KFAS_DAILY_EN="/sys/kernel/kfas/daily_sched_enable"
 KFAS_DAILY_MODE="/sys/kernel/kfas/daily_sched_mode"
 
@@ -18,26 +21,64 @@ w() {
     [ -w "$2" ] && printf '%s\n' "$1" > "$2" 2>/dev/null || true
 }
 
-cleanup_daily() {
+log_daily() {
+    printf 'kfas_daily: %s\n' "$*" >&2
+}
+
+# Unmount temporary PowerHAL bind mount(s) in init's mount namespace.
+# Falls back to lazy umount; returns non-zero if a mount is still present.
+unmount_powerhint_target() {
     while grep -q " $PH_TARGET " /proc/1/mountinfo 2>/dev/null; do
-        nsenter -t 1 -m -- umount "$PH_TARGET" 2>/dev/null || break
+        if nsenter -t 1 -m -- umount "$PH_TARGET" 2>/dev/null; then
+            continue
+        fi
+        log_daily "umount $PH_TARGET failed, trying lazy umount"
+        if nsenter -t 1 -m -- umount -l "$PH_TARGET" 2>/dev/null; then
+            continue
+        fi
+        log_daily "lazy umount $PH_TARGET failed, keeping $PH_LIVE"
+        return 1
     done
-    rm -f "$PH_LIVE" 2>/dev/null || true
-    rmdir "$LOCKDIR" 2>/dev/null || true
+    return 0
+}
+
+cleanup_daily() {
+    trap - EXIT INT TERM HUP
+    if unmount_powerhint_target; then
+        rm -f "$PH_LIVE" 2>/dev/null || true
+    else
+        log_daily "cleanup left $PH_LIVE in place (still mounted)"
+    fi
+    if [ "$LOCK_HELD" = 1 ]; then
+        exec 9>&- || true
+        LOCK_HELD=0
+    fi
 }
 
 acquire_lock() {
+    if ! command -v flock >/dev/null 2>&1; then
+        log_daily "flock unavailable, refusing to run without lock"
+        exit 1
+    fi
+    exec 9<>"$LOCK_FILE" || {
+        log_daily "failed to open lock file: $LOCK_FILE"
+        exit 1
+    }
     _lk_tries=0
-    while ! mkdir "$LOCKDIR" 2>/dev/null; do
-        _lk_tries=$((_lk_tries + 1))
-        if [ "$_lk_tries" -ge 100 ]; then
-            rmdir "$LOCKDIR" 2>/dev/null || rm -rf "$LOCKDIR" 2>/dev/null || true
-            mkdir "$LOCKDIR" 2>/dev/null || true
-            break
+    while ! flock -n 0 <&9; do
+        if [ "$_lk_tries" -ge 50 ]; then
+            exec 9>&- || true
+            log_daily "failed to acquire lock ($LOCK_FILE, timed out after 10s)"
+            exit 1
         fi
-        sleep 0.1
+        _lk_tries=$((_lk_tries + 1))
+        sleep 0.2
     done
-    trap cleanup_daily EXIT INT TERM HUP
+    LOCK_HELD=1
+    trap cleanup_daily EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 }
 
 has_kernel_daily() {
@@ -125,6 +166,66 @@ load_mode_params() {
     esac
 }
 
+normalize_cpuset_path() {
+    _ncp="$1"
+    case "$_ncp" in
+        '') printf '\n'; return 0 ;;
+        /dev/cpuset) _ncp="/" ;;
+        /dev/cpuset/*) _ncp="${_ncp#/dev/cpuset}" ;;
+    esac
+    case "$_ncp" in
+        /*) ;;
+        *) printf '\n'; return 0 ;;
+    esac
+    case "$_ncp" in
+        *[!A-Za-z0-9_./-]*) printf '\n'; return 0 ;;
+    esac
+    case "/$_ncp/" in
+        */../*) printf '\n'; return 0 ;;
+    esac
+    printf '%s\n' "$_ncp"
+}
+
+write_cpuset_task_logged() {
+    _wt_tid="$1"
+    _wt_file="$2"
+    if [ ! -w "$_wt_file" ]; then
+        log_daily "restore: cannot write tid $_wt_tid to $_wt_file"
+        return 1
+    fi
+    if ! printf '%s\n' "$_wt_tid" > "$_wt_file" 2>/dev/null; then
+        log_daily "restore: write failed: tid $_wt_tid -> $_wt_file"
+        return 1
+    fi
+    return 0
+}
+
+sf_tid_matches_saved_pid() {
+    _mt_tid="$1"
+    _mt_pid="$2"
+    if [ -n "$_mt_pid" ]; then
+        [ -d "/proc/$_mt_pid" ] || return 1
+        if [ -r "/proc/$_mt_tid/status" ]; then
+            _mt_tgid=$(awk '/^Tgid:/ { print $2; exit }' "/proc/$_mt_tid/status" 2>/dev/null)
+            [ -z "$_mt_tgid" ] || [ "$_mt_tgid" = "$_mt_pid" ] || return 1
+        fi
+        if [ -r "/proc/$_mt_pid/cmdline" ]; then
+            _mt_cmd=$(tr '\000' ' ' < "/proc/$_mt_pid/cmdline" 2>/dev/null)
+            case "$_mt_cmd" in
+                "") ;;
+                *surfaceflinger*|*composer-service*) ;;
+                *) return 1 ;;
+            esac
+        fi
+        return 0
+    fi
+    for _mt_vp in $(pidof surfaceflinger 2>/dev/null) $(pidof vendor.qti.hardware.display.composer-service 2>/dev/null); do
+        [ -n "$_mt_vp" ] || continue
+        [ -d "/proc/$_mt_vp/task/$_mt_tid" ] && return 0
+    done
+    return 1
+}
+
 setup_sf_cpuset() {
     _sf_cpus="${1:-0-6}"
     mkdir -p /dev/cpuset/sf 2>/dev/null || true
@@ -132,7 +233,59 @@ setup_sf_cpuset() {
     w "$_sf_cpus" /dev/cpuset/sf/cpus
     chmod 0755 /dev/cpuset/sf 2>/dev/null || true
     chmod 0664 /dev/cpuset/sf/cpus /dev/cpuset/sf/tasks /dev/cpuset/sf/cgroup.procs 2>/dev/null || true
-    for _p in $(pidof surfaceflinger 2>/dev/null) $(pidof vendor.qti.hardware.display.composer-service 2>/dev/null); do
+    _sf_pids="$(pidof surfaceflinger 2>/dev/null) $(pidof vendor.qti.hardware.display.composer-service 2>/dev/null)"
+    # Save each thread's original cpuset before the first migration. Drop
+    # stale entries so a restarted process is recorded from its live state.
+    mkdir -p "$USER_DIR" 2>/dev/null || true
+    if [ -f "$SF_CPUSET_STATE" ]; then
+        _sf_tmp="$SF_CPUSET_STATE.tmp.$$"
+        if : > "$_sf_tmp" 2>/dev/null; then
+            while read -r _stid _sorig _spid _srest; do
+                case "$_stid" in ''|*[!0-9]*) continue ;; esac
+                case "$_sorig" in /*) ;; *) continue ;; esac
+                [ "$_sorig" = "/sf" ] && continue
+                [ -d "/proc/$_stid" ] || continue
+                printf '%s %s %s\n' "$_stid" "$_sorig" "$_spid" >> "$_sf_tmp" 2>/dev/null || true
+            done < "$SF_CPUSET_STATE"
+            if [ -s "$_sf_tmp" ]; then
+                if ! mv -f "$_sf_tmp" "$SF_CPUSET_STATE" 2>/dev/null; then
+                    cat "$_sf_tmp" > "$SF_CPUSET_STATE" 2>/dev/null || true
+                    rm -f "$_sf_tmp" 2>/dev/null || true
+                fi
+            else
+                rm -f "$_sf_tmp" "$SF_CPUSET_STATE" 2>/dev/null || true
+            fi
+        fi
+    fi
+    for _p in $_sf_pids; do
+        [ -n "$_p" ] || continue
+        for _t in /proc/"$_p"/task/*; do
+            _tid="${_t##*/}"
+            [ -n "$_tid" ] || continue
+            _orig=""
+            if [ -r "$_t/cpuset" ]; then
+                IFS= read -r _orig < "$_t/cpuset" 2>/dev/null || true
+            fi
+            _orig=$(printf '%s' "$_orig" | tr -d ' \t\r\n')
+            if [ -z "$_orig" ]; then
+                log_daily "setup: cannot read cpuset for tid $_tid, skip save"
+                continue
+            fi
+            _orig=$(normalize_cpuset_path "$_orig")
+            if [ -z "$_orig" ]; then
+                log_daily "setup: invalid cpuset for tid $_tid, skip save"
+                continue
+            fi
+            [ "$_orig" = "/sf" ] && continue
+            if [ -f "$SF_CPUSET_STATE" ] && grep -q "^$_tid " "$SF_CPUSET_STATE" 2>/dev/null; then
+                continue
+            fi
+            if ! printf '%s %s %s\n' "$_tid" "$_orig" "$_p" >> "$SF_CPUSET_STATE" 2>/dev/null; then
+                log_daily "setup: failed to save cpuset for tid $_tid"
+            fi
+        done
+    done
+    for _p in $_sf_pids; do
         [ -n "$_p" ] || continue
         w "$_p" /dev/cpuset/sf/cgroup.procs
         for _t in /proc/"$_p"/task/*; do
@@ -143,14 +296,68 @@ setup_sf_cpuset() {
 }
 
 restore_sf_cpuset() {
-    for _p in $(pidof surfaceflinger 2>/dev/null) $(pidof vendor.qti.hardware.display.composer-service 2>/dev/null); do
-        [ -n "$_p" ] || continue
-        w "$_p" /dev/cpuset/system-background/cgroup.procs
-        for _t in /proc/"$_p"/task/*; do
-            _tid="${_t##*/}"
-            [ -n "$_tid" ] && w "$_tid" /dev/cpuset/system-background/tasks
+    if [ -s "$SF_CPUSET_STATE" ] && grep -q '^[0-9][0-9]* /' "$SF_CPUSET_STATE" 2>/dev/null; then
+        while read -r _tid _orig _opid _rest; do
+            case "$_tid" in ''|*[!0-9]*) continue ;; esac
+            case "$_orig" in /*) ;; *) continue ;; esac
+            _orig=$(normalize_cpuset_path "$_orig")
+            if [ "$_orig" = "/sf" ]; then
+                log_daily "restore: skip tid $_tid with invalid saved cpuset /sf"
+                continue
+            fi
+            if [ ! -d "/proc/$_tid" ] && { [ -z "$_opid" ] || [ ! -d "/proc/$_opid/task/$_tid" ]; }; then
+                log_daily "restore: skip tid $_tid (process exited)"
+                continue
+            fi
+            if ! sf_tid_matches_saved_pid "$_tid" "$_opid"; then
+                log_daily "restore: skip tid $_tid (reused or no longer sf/composer)"
+                continue
+            fi
+            if [ -z "$_orig" ]; then
+                log_daily "restore: invalid saved cpuset for tid $_tid, fallback system-background"
+                _tdir="/dev/cpuset/system-background"
+            elif [ "$_orig" = "/" ]; then
+                _tdir="/dev/cpuset"
+            else
+                _tdir="/dev/cpuset$_orig"
+            fi
+            if [ ! -d "$_tdir" ]; then
+                log_daily "restore: saved cpuset $_orig missing for tid $_tid, fallback system-background"
+                _tdir="/dev/cpuset/system-background"
+            fi
+            write_cpuset_task_logged "$_tid" "$_tdir/tasks" || true
+        done < "$SF_CPUSET_STATE"
+        # Any thread created after setup inherited /dev/cpuset/sf; move those
+        # without a saved origin to the default system-background group.
+        for _p in $(pidof surfaceflinger 2>/dev/null) $(pidof vendor.qti.hardware.display.composer-service 2>/dev/null); do
+            [ -n "$_p" ] || continue
+            for _t in /proc/"$_p"/task/*; do
+                _tid="${_t##*/}"
+                [ -n "$_tid" ] || continue
+                _cur=""
+                if [ -r "$_t/cpuset" ]; then
+                    IFS= read -r _cur < "$_t/cpuset" 2>/dev/null || true
+                fi
+                _cur=$(printf '%s' "$_cur" | tr -d ' \t\r\n')
+                [ -n "$_cur" ] || continue
+                _cur=$(normalize_cpuset_path "$_cur")
+                if [ "$_cur" = "/sf" ]; then
+                    write_cpuset_task_logged "$_tid" /dev/cpuset/system-background/tasks || true
+                fi
+            done
         done
-    done
+    else
+        log_daily "restore: sf cpuset state missing or empty, fallback system-background"
+        for _p in $(pidof surfaceflinger 2>/dev/null) $(pidof vendor.qti.hardware.display.composer-service 2>/dev/null); do
+            [ -n "$_p" ] || continue
+            w "$_p" /dev/cpuset/system-background/cgroup.procs
+            for _t in /proc/"$_p"/task/*; do
+                _tid="${_t##*/}"
+                [ -n "$_tid" ] && w "$_tid" /dev/cpuset/system-background/tasks
+            done
+        done
+    fi
+    rm -f "$SF_CPUSET_STATE" 2>/dev/null || true
     rmdir /dev/cpuset/sf 2>/dev/null || true
 }
 
@@ -1818,9 +2025,9 @@ mount_powerhint() {
     if [ "$_ph_profile" = "lean" ] && lean_powerhint_loaded; then
         return 0
     fi
-    while grep -q " $PH_TARGET " /proc/1/mountinfo 2>/dev/null; do
-        nsenter -t 1 -m -- umount "$PH_TARGET" 2>/dev/null || break
-    done
+    if ! unmount_powerhint_target; then
+        return 1
+    fi
     rm -f "$MODDIR/.kfas_powerhint.json" /data/local/tmp/.kfas_powerhint.json "$PH_LIVE"
     case "$_ph_profile" in
         lean) write_powerhint_lean_json ;;
@@ -1830,7 +2037,13 @@ mount_powerhint() {
     chmod 0644 "$PH_LIVE"
     chown 0:0 "$PH_LIVE"
     chcon u:object_r:vendor_configs_file:s0 "$PH_LIVE" 2>/dev/null || true
-    nsenter -t 1 -m -- mount --bind "$PH_LIVE" "$PH_TARGET"
+    if ! nsenter -t 1 -m -- mount --bind "$PH_LIVE" "$PH_TARGET" 2>/dev/null; then
+        log_daily "mount --bind $PH_LIVE -> $PH_TARGET failed"
+        if ! grep -q " $PH_TARGET " /proc/1/mountinfo 2>/dev/null; then
+            rm -f "$PH_LIVE" 2>/dev/null || true
+        fi
+        return 1
+    fi
     stop vendor.power-hal-aidl 2>/dev/null || true
     _st_tries=0
     while [ "$(getprop init.svc.vendor.power-hal-aidl)" != "stopped" ] && [ "$_st_tries" -lt 20 ]; do
@@ -1846,17 +2059,20 @@ mount_powerhint() {
         _ph_tries=$((_ph_tries + 1))
         sleep 0.2
     done
-    while grep -q " $PH_TARGET " /proc/1/mountinfo 2>/dev/null; do
-        nsenter -t 1 -m -- umount "$PH_TARGET" 2>/dev/null || break
-    done
+    if ! unmount_powerhint_target; then
+        return 1
+    fi
     rm -f "$PH_LIVE"
 }
 
 umount_powerhint() {
-    while grep -q " $PH_TARGET " /proc/1/mountinfo 2>/dev/null; do
-        nsenter -t 1 -m -- umount "$PH_TARGET" 2>/dev/null || break
-    done
-    rm -f "$PH_LIVE" "$MODDIR/.kfas_powerhint.json" /data/local/tmp/.kfas_powerhint.json
+    _ph_um_rc=0
+    if unmount_powerhint_target; then
+        rm -f "$PH_LIVE" "$MODDIR/.kfas_powerhint.json" /data/local/tmp/.kfas_powerhint.json
+    else
+        log_daily "skipping removal of $PH_LIVE while still mounted"
+        _ph_um_rc=1
+    fi
     stop vendor.power-hal-aidl 2>/dev/null || true
     _st_tries=0
     while [ "$(getprop init.svc.vendor.power-hal-aidl)" != "stopped" ] && [ "$_st_tries" -lt 20 ]; do
@@ -1864,6 +2080,7 @@ umount_powerhint() {
         sleep 0.1
     done
     start vendor.power-hal-aidl 2>/dev/null || true
+    return "$_ph_um_rc"
 }
 
 apply_freq_daily() {
@@ -1968,7 +2185,7 @@ apply_base() {
     setup_sf_cpuset "0-6"
 
     if has_kernel_daily; then
-        mount_powerhint lean
+        mount_powerhint lean || return 1
         apply_common_sysfs
 
         w "0 0 0 0 0 0 0 0" /proc/sys/walt/input_boost/input_boost_freq
@@ -1989,7 +2206,7 @@ apply_base() {
         return
     fi
 
-    mount_powerhint daily
+    mount_powerhint daily || return 1
     apply_common_sysfs
     w "$IB_FREQ" /proc/sys/walt/input_boost/input_boost_freq
     w "$IB_MS" /proc/sys/walt/input_boost/input_boost_ms
@@ -2035,7 +2252,7 @@ apply_game() {
         return
     fi
 
-    mount_powerhint game
+    mount_powerhint game || return 1
     apply_freq_game
 
     w "0 0 0 0 0 0 0 0" /proc/sys/walt/input_boost/input_boost_freq
@@ -2072,10 +2289,14 @@ apply_daily() {
 }
 
 restore_stock() {
+    _rs_rc=0
     if has_kernel_daily; then
         w 0 "$KFAS_DAILY_EN"
     fi
-    umount_powerhint
+    if ! umount_powerhint; then
+        log_daily "restore: umount_powerhint failed, continuing sysfs rollback"
+        _rs_rc=1
+    fi
     restore_sf_cpuset
     apply_freq_game
 
@@ -2129,6 +2350,7 @@ restore_stock() {
     w 0-7 /dev/cpuset/foreground/cpus
     w 0-7 /dev/cpuset/foreground_window/cpus
     w 0-7 /dev/cpuset/top-app/cpus
+    return "$_rs_rc"
 }
 
 case "$1" in

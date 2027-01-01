@@ -49,6 +49,16 @@
 
 - **KFAS 内核侧重构整理（纯清理，无行为变化）**（`drivers/kfas/{kfas_internal.h,kfas_daily.c,kfas_freq.c,kfas_gpu.c,kfas_place.c,kfas_sysfs.c,kfas_touch.c}`）：`kfas_internal.h` 新增共享辅助 `kfas_cmp_u32_asc`/`kfas_sort_dedup_u32`（统一 `kfas_freq.c` 与 `kfas_sysfs.c` 的 OPP/FPS 排序去重）、`kfas_managed_orig_reset_on_fork`（统一 `kfas_daily.c`/`kfas_place.c` 的 reset_on_fork 保存逻辑）、`kfas_gpu.c` 抽出 `kfas_gpu_busy_pct`、`kfas_freq.c` 抽出 `spike_limit_ns`、`kfas_place.c` 抽出 `kfas_place_reset_state_locked`、`kfas_sysfs.c` 抽出 `kfas_store_bool`/`kfas_copy_trim`、`kfas_touch.c` 抽出 `kfas_touch_schedule_release_locked`；`daily_sched_hold_ms_store` 的 200–5000 范围校验交由 `kfas_touch_set_hold_ms` 内部钳制。无功能改动。回退：`git revert <本提交>`。
 
+- **KFAS Controller 日用\/卸载路径加固（第二期）**：
+  - **改动文件**：`kfas_module/kfas_daily.sh`、`kfas_module/uninstall.sh`（未改 `module.prop` 版本号，未打包）。
+  - **内容**：
+    - `kfas_daily.sh` 锁：`acquire_lock` 原为目录锁、超时强删且未持锁也会进入临界区，改为 `flock -n` + 有界重试（50×0.2s，总 10s 超时语义不变），超时记日志并退出、不再进入临界区；`cleanup` 幂等。注：toybox\/busybox 的 `flock` 无 `-w` 选项，初版 `-w` 写法已在独立复核中纠正。
+    - `kfas_daily.sh` PowerHAL 挂载回滚：`mount --bind` 校验返回码；`umount` 失败记日志后改 `umount -l`，仍失败则保留挂载与 `PH_LIVE` 并返回 1（防止 `/proc/1/mountinfo` 出现 `(deleted)` 残留）；`restore_stock` 在完成全部 sysfs 回滚后传播非零返回值。
+    - `kfas_daily.sh` cpuset：`setup` 迁移前逐线程保存原 cpuset 到状态文件（`$USER_DIR/sf_cpuset_orig`），`restore` 按 Tgid+cmdline 校验后恢复原组，目录缺失回退 `system-background`；状态路径做非法字符与 `..` 校验；停用后新合成线程不再被困在小核。
+    - `uninstall.sh`：watcher 改为精确 argv 匹配（活动目录与 `modules_update`），`TERM` 后有界等待再 `kill -9`；reload\/config\/watcher\/daily 各锁先持锁再清理、忙则保留；`ph_tmp` 按挂载点\/root token 检测真实 bind 挂载，仍挂载则保留；`restore` 的 stderr 与非零 rc 记日志且卸载继续；补齐 `.kfas_*` 残留清理与 `daily_sched_enable=0` 兜底。
+  - **验证边界**：`sh -n`\/`bash -n`、`git diff --check`、`/tmp` stub 用例与真实 tmpfs bind 用例通过；未在 Android 真机（mksh\/toybox\/cgroupfs\/nsenter\/Magisk 卸载器）验证，未编译、未刷机，脚本行为属未验证项。
+  - **回退**：`git revert <本提交>`。
+
 ### 2026-12-31
 
 - **SELinux：暴露 `security_sid_to_context_core` / `security_context_to_sid_core` 符号（Kora 0.3.403 selinux_clean 真正必需的符号）**（`security/selinux/ss/services.c`、`security/selinux/include/security.h`）：两函数由 `static` 改为 `__visible noinline` 并在头文件补声明，使其进入 kallsyms，不被 ThinLTO 内联/消除。无逻辑改动。回退：`git revert <本提交>`。
